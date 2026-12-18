@@ -19,7 +19,12 @@ const MEDIA_EXT = /\.(mp4|webm|mkv|mov|m4v|avi|flv|ogv|3gp|mp3|m4a|aac|ogg|opus|
 const MANIFEST_EXT = /\.(m3u8|mpd)(?:$|[?#])/i;
 const SKIP_EXT = /\.(ts|m4s|vtt|srt|jpg|jpeg|png|gif|webp|svg|css|js|json|woff2?|html?)(?:$|[?#])/i;
 const SEGMENT_HINT = /(?:^|[\/_.-])(seg|segment|chunk|frag|fragment|part)[-_]?\d+(?:[\/_.-]|$)/i;
+// Altyazı dosyaları ve altyazı listeleri (ör. sublist_aud1.txt) video değildir.
+const SUBTITLE_PATH = /(?:^|[\/_.-])(?:sublist|subtitles?|captions?|vtt|srt|ass|ssa)(?:[\/_.-]|$)/i;
 const BLOCKED_HOSTS = /(^|\.)googlevideo\.com$/i;
+// Reklam/analitik izleme istekleri video değildir; yakalanmamalı.
+const JUNK_URL = /\/cdn-cgi\/|[/?&](?:rum|beacon|telemetry|analytics|collect|pagead|liverail)(?:[/.?&=]|$)|\/log(?:\?|$)|\/gen_204(?:\?|$)|\/api\/stats(?:\?|\/|$)|\/ptracking(?:\?|$)|facebook\.com\/tr(?:\?|$)/i;
+const JUNK_HOSTS = /(^|\.)(?:google-analytics\.com|googletagmanager\.com|doubleclick\.net|googleadservices\.com|googlesyndication\.com|scorecardresearch\.com|hotjar\.com|clarity\.ms|sentry\.io|mixpanel\.com|segment\.(?:io|com)|amplitude\.com|mc\.yandex\.(?:ru|com)|nr-data\.net|datadoghq\.com|bugsnag\.com|newrelic\.com|bat\.bing\.com|connect\.facebook\.net)$/i;
 
 const tabInfoCache = new Map();
 const locks = new Map();
@@ -131,9 +136,12 @@ function shouldIgnore(url) {
   if (url.includes('127.0.0.1:8765') || url.includes('localhost:8765')) return true;
   if (SKIP_EXT.test(url)) return true;
   if (SEGMENT_HINT.test(url)) return true;
+  if (JUNK_URL.test(url)) return true;
   try {
-    const host = new URL(url).hostname;
-    if (BLOCKED_HOSTS.test(host)) return true;
+    const parsed = new URL(url);
+    const host = parsed.hostname;
+    if (SUBTITLE_PATH.test(parsed.pathname)) return true;
+    if (BLOCKED_HOSTS.test(host) || JUNK_HOSTS.test(host)) return true;
   } catch {
     return true;
   }
@@ -216,10 +224,20 @@ function classify(contentType, url) {
   return null;
 }
 
+function isMasterPlaylist(url) {
+  try {
+    const pathname = new URL(url).pathname.toLowerCase();
+    return /(?:^|[\/_.-])master(?:[\/_.-]|$)/.test(pathname);
+  } catch {
+    return false;
+  }
+}
+
 function mediaLabel(item) {
   const ct = String(item.contentType || '').toLowerCase();
   const url = String(item.url || '');
   if (item.kind === 'hls' || item.kind === 'dash') {
+    if (item.kind === 'hls' && isMasterPlaylist(url)) return 'ANA VİDEO';
     const m = url.match(/(2160|1440|1080|720|480|360|240)/);
     if (m) return 'AKIŞ ' + m[1] + 'p';
     return item.kind === 'dash' ? 'DASH' : 'AKIŞ';
@@ -374,8 +392,17 @@ async function handleDetection(tabId, rawUrl, contentType, size, source, initiat
   // Film siteleri videoyu octet-stream veya uzantısız URL ile sunabilir.
   if (!kind) {
     const ct = String(contentType || '').toLowerCase();
+    let parsedUrl = null;
+    try {
+      parsedUrl = new URL(url);
+    } catch {}
+    const pathname = parsedUrl ? parsedUrl.pathname : '';
+    // Oynatıcı embed sayfası (HTML) medya dosyası değildir; indirme denemesi
+    // 404 hatasına yol açar. Gerçek medya türü olanlar bu kapsam dışıdır.
+    if (requestType !== 'media' && /\/embed(?:\/|$)/i.test(pathname)) return;
     if (ct.includes('octet-stream') || ct.includes('binary') || ct === '' || ct.includes('text/plain')) {
-      if (/video|stream|play|master|playlist|media|cdn|m3u8|m3u|mpd/i.test(url)) kind = 'direct';
+      const target = parsedUrl ? parsedUrl.pathname + parsedUrl.search : url;
+      if (/(?:^|[\/_.?&=-])(?:video|stream|streaming|play|player|master|playlist|manifest|media|m3u8|m3u|mpd)(?:[\/_.?&=-]|$)/i.test(target)) kind = 'direct';
     }
   }
   // /m3u/ yolu manifest (HLS) olarak değerlendir.
@@ -510,7 +537,12 @@ ext.webRequest.onHeadersReceived.addListener(
     if (/prefetch/i.test(purpose)) return;
     const isManifestUrl = MANIFEST_EXT.test(details.url) || /\/m3u\//i.test(details.url);
     const isMediaUrl = MEDIA_EXT.test(details.url);
-    const looksLikeVideoPath = /video|stream|play|master|playlist|media|cdn|m3u8|m3u|mpd/i.test(details.url);
+    let looksLikeVideoPath = false;
+    try {
+      const parsedUrl = new URL(details.url);
+      const target = parsedUrl.pathname + parsedUrl.search;
+      looksLikeVideoPath = /(?:^|[\/_.?&=-])(?:video|stream|streaming|play|player|master|playlist|manifest|media|m3u8|m3u|mpd)(?:[\/_.?&=-]|$)/i.test(target);
+    } catch {}
     const ctLower = String(contentType || '').toLowerCase();
     const isVideoCt = ctLower.startsWith('video/') || ctLower.startsWith('audio/') ||
       ctLower.includes('mpegurl') || ctLower.includes('dash+xml') ||
@@ -633,7 +665,7 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
         kind: item.kind || 'direct',
         contentType: item.contentType || '',
         size: Number(item.size) || 0,
-        label: appLabels[item.url] || mediaLabel(item),
+        label: isMasterPlaylist(item.url) ? 'ANA VİDEO' : (appLabels[item.url] || mediaLabel(item)),
       }));
       sendResponse({ ok: true, items });
     })().catch(() => sendResponse({ ok: false, items: [] }));
@@ -651,7 +683,7 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const item = (record.items || []).find((entry) => entry.url === url) || {};
       const body = {
         url,
-        kind: item.kind || 'direct',
+        kind: message.kind || item.kind || 'direct',
         title: item.title || item.pageTitle || '',
         page_url: item.pageUrl || record.pageUrl || '',
         referer: item.referer || record.pageUrl || '',

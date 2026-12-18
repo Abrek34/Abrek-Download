@@ -7,7 +7,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from core.i18n import t
-from core.utils import human_duration, human_eta, human_size, human_speed
+from core.utils import diagnose_error, human_duration, human_eta, human_size, human_speed
 
 from . import theme
 from .theme import (
@@ -19,13 +19,10 @@ from .theme import (
     BORDER_LIGHT,
     CARD,
     CARD_ALT,
-    CARD_HOVER,
-    GREEN,
     MUTED,
     RED,
     TEXT,
     TEXT_DIM,
-    YELLOW,
     draw_progress,
     draw_status_icon,
     ellipsize,
@@ -311,7 +308,11 @@ class TaskCard(tk.Frame):
                 parts.append(detail)
             return ellipsize("   ·   ".join(parts) or detail or t("task.info.working"), 120)
         if status == "queued":
-            return ellipsize(detail or t("task.info.waiting"), 120)
+            text = detail or t("task.info.waiting")
+            priority = str(data.get("priority") or "normal")
+            if priority in {"high", "low"}:
+                text = f"[{t('task.priority.' + priority)}] {text}"
+            return ellipsize(text, 120)
         if status == "paused":
             parts = []
             if total:
@@ -328,7 +329,11 @@ class TaskCard(tk.Frame):
                 parts.append(os.path.basename(str(data["filepath"])))
             return ellipsize("   ·   ".join(parts) or t("task.status.completed"), 130)
         if status == "error":
-            return ellipsize(data.get("error") or t("task.info.unknown_error"), 150)
+            suggestion = diagnose_error(
+                str(data.get("error") or ""),
+                str(data.get("log_tail") or ""),
+            )
+            return ellipsize(suggestion or t("task.info.unknown_error"), 150)
         return ellipsize(detail or t("task.status.canceled"), 120)
 
     def _draw_progress(self) -> None:
@@ -352,42 +357,67 @@ class TaskCard(tk.Frame):
         for child in self.buttons.winfo_children():
             child.destroy()
 
-        actions: list[tuple[str, str, str]] = []
+        primary: list[tuple[str, str, str]] = []
+        more: list[tuple[str, str]] = []
         if status in {"queued", "starting", "analyzing", "downloading", "processing"}:
-            actions.append((t("downloads.action.pause"), "pause", "ghost"))
-            actions.append((t("downloads.action.cancel"), "cancel", "danger"))
-        if status == "queued":
-            actions.append((t("downloads.action.move_up"), "move_up", "ghost"))
-            actions.append((t("downloads.action.move_down"), "move_down", "ghost"))
+            primary.append((t("downloads.action.pause"), "pause", "ghost"))
+            primary.append((t("downloads.action.cancel"), "cancel", "danger"))
+            if status == "queued":
+                more.append((t("downloads.action.move_up"), "move_up"))
+                more.append((t("downloads.action.move_down"), "move_down"))
+                more.append((t("downloads.action.priority_high"), "priority:high"))
+                more.append((t("downloads.action.priority_normal"), "priority:normal"))
+                more.append((t("downloads.action.priority_low"), "priority:low"))
         elif status in {"pausing", "canceling"}:
             label = t("task.action.pausing") if status == "pausing" else t("task.action.canceling")
-            actions.append((label, "", "subtle"))
+            primary.append((label, "", "subtle"))
         elif status == "paused":
-            actions.append((t("downloads.action.resume"), "resume", "primary"))
-            actions.append((t("downloads.action.cancel"), "cancel", "danger"))
+            primary.append((t("downloads.action.resume"), "resume", "primary"))
+            primary.append((t("downloads.action.cancel"), "cancel", "danger"))
         elif status in {"error", "canceled"}:
-            actions.append((t("downloads.action.retry"), "retry", "primary"))
+            primary.append((t("downloads.action.retry"), "retry", "primary"))
             if has_error:
-                actions.append((t("downloads.action.details"), "details", "ghost"))
-                actions.append((t("downloads.action.diagnose"), "diagnose", "ghost"))
-            actions.append((t("downloads.action.remove"), "remove", "ghost"))
+                primary.append((t("downloads.action.details"), "details", "ghost"))
+            more.append((t("downloads.action.remove"), "remove"))
         elif status == "completed":
             if has_file:
-                actions.append((t("downloads.action.play"), "open", "primary"))
-                actions.append((t("downloads.action.folder"), "folder", "ghost"))
-                actions.append((t("downloads.action.extract_audio"), "audio", "ghost"))
-            actions.append((t("downloads.action.redownload"), "redownload", "ghost"))
-            actions.append((t("downloads.action.remove"), "remove", "ghost"))
+                primary.append((t("downloads.action.play"), "open", "primary"))
+                primary.append((t("downloads.action.folder"), "folder", "ghost"))
+                more.append((t("downloads.action.extract_audio"), "audio"))
+            more.append((t("downloads.action.redownload"), "redownload"))
+            more.append((t("downloads.action.remove"), "remove"))
 
-        for text, action, kind in reversed(actions):
-            if action:
-                command = lambda a=action: self._run_action(a)
-            else:
-                command = None
+        # Önce "⋯" menüsünü en sağa yerleştir, ana düğmeler onun soluna gelir.
+        if more:
+            self._more_actions = more
+            self._menu_button = make_button(
+                self.buttons,
+                "⋯",
+                self._open_actions_menu,
+                kind="ghost",
+                size=9,
+                padx=10,
+            )
+            self._menu_button.pack(side="right", padx=(8, 0))
+
+        for text, action, kind in reversed(primary):
+            command = (lambda a=action: self._run_action(a)) if action else None
             button = make_button(self.buttons, text, command, kind=kind, size=9)
             if command is None:
                 button.configure(state="disabled", cursor="arrow", fg=MUTED)
             button.pack(side="right", padx=(8, 0))
+
+    def _open_actions_menu(self) -> None:
+        items = getattr(self, "_more_actions", [])
+        if not items:
+            return
+        menu = theme.make_menu(self)
+        for label, action in items:
+            menu.add_command(
+                label=label,
+                command=lambda a=action: self._run_action(a),
+            )
+        theme.popup_menu(self._menu_button, menu)
 
     def _run_action(self, action: str) -> None:
         task_id = self.data.get("id", "")
@@ -419,6 +449,8 @@ class TaskCard(tk.Frame):
             self.app.move_task(task_id, -1)
         elif action == "move_down":
             self.app.move_task(task_id, 1)
+        elif action.startswith("priority:"):
+            self.app.set_priority(task_id, action.split(":", 1)[1])
 
     def _on_open_file(self, _event=None) -> None:
         if self.data.get("status") == "completed" and self.data.get("filepath"):
@@ -489,15 +521,15 @@ class CaptureCard(tk.Frame):
             anchor="w",
         ).pack(side="left", fill="x", expand=True)
 
-        url = str(data.get("url") or "")
-        tk.Label(
-            texts,
-            text=ellipsize(url, 112),
-            bg=CARD,
-            fg="#65708a",
-            font=mono(8),
-            anchor="w",
-        ).pack(fill="x", pady=(4, 0))
+        if data.get("drm"):
+            tk.Label(
+                texts,
+                text=t("captures.drm_hint"),
+                bg=CARD,
+                fg=theme.RED,
+                font=font(9),
+                anchor="w",
+            ).pack(fill="x", pady=(4, 0))
 
         buttons = tk.Frame(body, bg=CARD)
         buttons.pack(side="right", padx=(12, 0), anchor="n")
@@ -560,17 +592,18 @@ class EmptyState(tk.Frame):
         message: str,
         action_text: str | None = None,
         command=None,
+        steps: list[tuple[str, str]] | None = None,
     ):
         super().__init__(parent, bg=BG)
         box = tk.Frame(self, bg=BG)
-        box.pack(expand=True, pady=70)
+        box.pack(expand=True, pady=(36 if steps else 70, 30))
 
         icon = tk.Canvas(box, width=76, height=76, bg=BG, highlightthickness=0, bd=0)
         icon.pack(pady=(0, 14))
         icon.create_oval(4, 4, 72, 72, fill=BG_SOFT, outline=BORDER)
         icon.create_text(38, 37, text=symbol, fill=BORDER_LIGHT, font=font(26, "bold"))
 
-        self.title_label = tk.Label(box, text=title, bg=BG, fg=TEXT, font=font(14, "bold"))
+        self.title_label = tk.Label(box, text=title, bg=BG, fg=TEXT, font=font(15, "bold"))
         self.title_label.pack()
         self.message_label = tk.Label(
             box,
@@ -579,12 +612,47 @@ class EmptyState(tk.Frame):
             fg=MUTED,
             font=font(10),
             justify="center",
-            wraplength=460,
+            wraplength=520,
             pady=6,
         )
         self.message_label.pack()
+        if steps:
+            grid = tk.Frame(box, bg=BG)
+            grid.pack(pady=(10, 0))
+            for index, (step_title, step_desc) in enumerate(steps, start=1):
+                column = index - 1
+                grid.grid_columnconfigure(column, weight=1, uniform="step")
+                card = tk.Frame(
+                    grid,
+                    bg=CARD,
+                    highlightthickness=1,
+                    highlightbackground=BORDER,
+                )
+                card.grid(row=0, column=column, padx=5, sticky="nsew")
+                marker = tk.Canvas(card, width=28, height=28, bg=CARD, highlightthickness=0, bd=0)
+                marker.pack(pady=(12, 6))
+                marker.create_oval(1, 1, 27, 27, fill=ACCENT_SOFT, outline="")
+                marker.create_text(14, 14, text=str(index), fill=ACCENT, font=font(9, "bold"))
+                tk.Label(
+                    card,
+                    text=step_title,
+                    bg=CARD,
+                    fg=TEXT,
+                    font=font(9, "bold"),
+                    justify="center",
+                    wraplength=170,
+                ).pack(padx=10)
+                tk.Label(
+                    card,
+                    text=step_desc,
+                    bg=CARD,
+                    fg=MUTED,
+                    font=font(8),
+                    justify="center",
+                    wraplength=170,
+                ).pack(padx=10, pady=(4, 12))
         if action_text and command:
-            make_button(box, action_text, command, kind="primary", size=10, padx=18, pady=8).pack(pady=(12, 0))
+            make_button(box, action_text, command, kind="primary", size=10, padx=18, pady=8).pack(pady=(14, 0))
 
 
 def show_details_dialog(parent: tk.Misc, data: dict) -> None:
@@ -592,7 +660,7 @@ def show_details_dialog(parent: tk.Misc, data: dict) -> None:
     window = tk.Toplevel(parent)
     window.title(t("details.title"))
     window.configure(bg=BG)
-    window.geometry("760x520")
+    window.geometry("780x600")
     window.minsize(560, 360)
     window.transient(parent)
 
@@ -614,6 +682,48 @@ def show_details_dialog(parent: tk.Misc, data: dict) -> None:
         font=font(9, "bold"),
         anchor="w",
     ).pack(fill="x", pady=(4, 0))
+
+    if data.get("error"):
+        suggestion = diagnose_error(
+            str(data.get("error") or ""),
+            str(data.get("log_tail") or ""),
+        )
+        panel = tk.Frame(
+            window,
+            bg=ACCENT_SOFT,
+            highlightthickness=1,
+            highlightbackground=ACCENT,
+        )
+        panel.pack(fill="x", padx=22, pady=(0, 12))
+        panel_inner = tk.Frame(panel, bg=ACCENT_SOFT)
+        panel_inner.pack(fill="x", padx=14, pady=10)
+        tk.Label(
+            panel_inner,
+            text=t("details.suggestion_heading"),
+            bg=ACCENT_SOFT,
+            fg=ACCENT,
+            font=font(8, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            panel_inner,
+            text=suggestion,
+            bg=ACCENT_SOFT,
+            fg=TEXT,
+            font=font(10),
+            anchor="w",
+            justify="left",
+            wraplength=680,
+        ).pack(fill="x", pady=(4, 0))
+
+    tk.Label(
+        window,
+        text=t("details.technical_heading"),
+        bg=BG,
+        fg=MUTED,
+        font=font(8, "bold"),
+        anchor="w",
+    ).pack(fill="x", padx=22, pady=(0, 6))
 
     text_frame = tk.Frame(window, bg=BG)
     text_frame.pack(fill="both", expand=True, padx=22, pady=(0, 12))
@@ -667,6 +777,20 @@ def show_details_dialog(parent: tk.Misc, data: dict) -> None:
     copy_button = make_button(footer, t("details.copy_url"), None, kind="ghost", size=9, bg=BG)
     copy_button.pack(side="right", padx=(0, 8))
 
+    copy_details_button = make_button(
+        footer,
+        t("details.copy_details"),
+        None,
+        kind="ghost",
+        size=9,
+        bg=BG,
+    )
+    copy_details_button.pack(side="right", padx=(0, 8))
+
+    def flash(button: tk.Button, done_text: str, normal_text: str) -> None:
+        button.configure(text=done_text)
+        window.after(1800, lambda: button.configure(text=normal_text))
+
     def copy_url() -> None:
         url = str(data.get("url") or "")
         if not url:
@@ -674,18 +798,26 @@ def show_details_dialog(parent: tk.Misc, data: dict) -> None:
         try:
             window.clipboard_clear()
             window.clipboard_append(url)
-            copy_button.configure(text=t("details.copied"))
-            window.after(1800, lambda: copy_button.configure(text=t("details.copy_url")))
+            flash(copy_button, t("details.copied"), t("details.copy_url"))
+        except tk.TclError:
+            pass
+
+    def copy_details() -> None:
+        try:
+            window.clipboard_clear()
+            window.clipboard_append("\n".join(lines))
+            flash(copy_details_button, t("details.copied"), t("details.copy_details"))
         except tk.TclError:
             pass
 
     copy_button.configure(command=copy_url)
+    copy_details_button.configure(command=copy_details)
     window.bind("<Escape>", lambda _event: window.destroy())
 
     window.update_idletasks()
     try:
-        x = parent.winfo_rootx() + max(0, (parent.winfo_width() - 760) // 2)
-        y = parent.winfo_rooty() + max(0, (parent.winfo_height() - 520) // 2)
+        x = parent.winfo_rootx() + max(0, (parent.winfo_width() - 780) // 2)
+        y = parent.winfo_rooty() + max(0, (parent.winfo_height() - 600) // 2)
         window.geometry(f"+{x}+{y}")
     except tk.TclError:
         pass

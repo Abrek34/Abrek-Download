@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
-import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 os.environ["ABREK_LANG"] = "tr"
@@ -108,6 +109,49 @@ video.m3u8
                 manager._probe_capture(capture.id)
                 ytdlp.assert_not_called()
         self.assertTrue(capture.drm)
+
+    def test_probe_with_ytdlp_runs_as_instance_method_with_config(self):
+        manager = DownloadManager.__new__(DownloadManager)
+        manager.config = {"ssl_verify": True, "proxy": ""}
+        payload = {
+            "formats": [
+                {"video_ext": "mp4", "audio_ext": "none", "height": 1080},
+                {"video_ext": "none", "audio_ext": "m4a"},
+            ],
+            "title": "Örnek",
+        }
+        completed = SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(payload),
+            stderr="",
+        )
+        with mock.patch(
+            "core.manager.subprocess.run", return_value=completed
+        ) as run:
+            probe = manager._probe_with_ytdlp(
+                "https://example.test/video", "https://example.test/page"
+            )
+        self.assertIsNotNone(probe)
+        self.assertTrue(probe.has_video)
+        self.assertTrue(probe.has_audio)
+        self.assertEqual(probe.height, 1080)
+        self.assertEqual(probe.source, "yt-dlp")
+        command = run.call_args.args[0]
+        self.assertIn("https://example.test/video", command)
+        self.assertTrue(
+            any("Referer:https://example.test/page" in part for part in command)
+        )
+        self.assertEqual(run.call_args.kwargs["timeout"], 45)
+
+    def test_probe_with_ytdlp_rejects_failed_process(self):
+        manager = DownloadManager.__new__(DownloadManager)
+        manager.config = {}
+        completed = SimpleNamespace(returncode=1, stdout="", stderr="hata")
+        with mock.patch("core.manager.subprocess.run", return_value=completed) as run:
+            self.assertIsNone(
+                manager._probe_with_ytdlp("https://example.test/video", "")
+            )
+        self.assertTrue(run.called)
 
     def test_download_capture_blocks_drm(self):
         capture = Capture(url="https://cdn.test/drm.m3u8", kind="hls", drm=True)

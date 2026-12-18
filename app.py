@@ -18,15 +18,96 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from tkinter import messagebox
 
-try:
-    import pystray
-    from PIL import Image as PILImage
-    TRAY_AVAILABLE = True
-except Exception:
-    pystray = None
-    PILImage = None
-    TRAY_AVAILABLE = False
 
+def _pystray_backend_name(module) -> str:
+    """pystray arka uç adını (ör. ``appindicator``, ``gtk``, ``xorg``) döner."""
+    icon_cls = getattr(module, "Icon", None)
+    module_name = str(getattr(icon_cls, "__module__", "") or "")
+    if module_name:
+        return module_name.rsplit(".", 1)[-1].lstrip("_") or "pystray"
+    return "pystray"
+
+
+def _pystray_has_menu(module) -> bool:
+    """pystray arka ucunun menü sunup sunmadığını döner.
+
+    Örneğin ``xorg`` arka ucu yalnızca tıklamayı destekler (``HAS_MENU=False``);
+    bu durumda "kapatınca tepsiye gizle" davranışı güvenli biçimde kapatmaya
+    döner çünkü kullanıcı menüdeki Çıkış'a ulaşamaz.
+    """
+    icon_cls = getattr(module, "Icon", None)
+    return bool(getattr(icon_cls, "HAS_MENU", False))
+
+
+def should_hide_to_tray(
+    *,
+    force_quit: bool,
+    tray_icon,
+    tray_has_menu: bool,
+    close_to_tray: bool,
+) -> bool:
+    """Pencere kapatılırken tepsiye gizlenilip gizlenilmeyeceğine karar verir."""
+    return bool(
+        not force_quit
+        and tray_icon is not None
+        and tray_has_menu
+        and close_to_tray
+    )
+
+
+def _load_tray_modules():
+    """Sistem tepsisi kütüphanelerini yükler; menülü yedek arka uçları dener.
+
+    Önce pystray'nin varsayılan arka ucu (Ayatana AppIndicator) denenir.
+    Bu paket yoksa (ör. KDE Wayland) Gtk.StatusIcon tabanlı ``gtk`` arka ucu
+    X11/XWayland üzerinden menü desteğiyle kullanılır; o da mümkün değilse
+    yalnızca tıklamayla pencereyi gösteren ``xorg`` arka ucuna düşülür.
+    """
+    try:
+        import pystray as _pystray
+        from PIL import Image as _PILImage
+
+        return _pystray, _PILImage
+    except Exception:
+        pass
+    if os.name != "posix" or not os.environ.get("DISPLAY"):
+        return None, None
+    old_gdk = os.environ.get("GDK_BACKEND")
+    old_backend = os.environ.get("PYSTRAY_BACKEND")
+    try:
+        for backend_name in ("gtk", "xorg"):
+            for key in [name for name in sys.modules if name == "pystray" or name.startswith("pystray.")]:
+                sys.modules.pop(key, None)
+            os.environ["PYSTRAY_BACKEND"] = backend_name
+            if backend_name == "gtk":
+                os.environ["GDK_BACKEND"] = "x11"
+            elif old_gdk is None:
+                os.environ.pop("GDK_BACKEND", None)
+            else:
+                os.environ["GDK_BACKEND"] = old_gdk
+            try:
+                import pystray as _pystray
+                from PIL import Image as _PILImage
+
+                return _pystray, _PILImage
+            except Exception:
+                continue
+        return None, None
+    finally:
+        if old_gdk is None:
+            os.environ.pop("GDK_BACKEND", None)
+        else:
+            os.environ["GDK_BACKEND"] = old_gdk
+        if old_backend is None:
+            os.environ.pop("PYSTRAY_BACKEND", None)
+        else:
+            os.environ["PYSTRAY_BACKEND"] = old_backend
+
+
+pystray, PILImage = _load_tray_modules()
+TRAY_AVAILABLE = pystray is not None and PILImage is not None
+
+from core.binaries import find_ffmpeg
 from core.config import (
     API_HOST,
     API_PORT,
@@ -40,9 +121,9 @@ from core.config import (
 )
 from core.manager import DownloadManager
 from core.server import ApiServer
+from core.tray import NativeSystemTray, native_tray_available
 from core.i18n import t
 from core.utils import (
-    diagnose_error,
     first_url_argument,
     human_speed,
     is_http_url,
@@ -54,6 +135,7 @@ from ui.captures import CapturesPage
 from ui.downloads import DownloadsPage
 from ui.extension import ExtensionPage
 from ui.settings import SettingsPage
+from ui.welcome import WelcomeDialog, show_quick_guide
 from ui.theme import (
     ACCENT,
     BG,
@@ -72,7 +154,6 @@ from ui.theme import (
     YELLOW,
     font,
     make_button,
-    mono,
     rounded_rect,
     setup_style,
 )
@@ -137,6 +218,8 @@ class VideoAvciApp(tk.Tk):
         self._active_page = "downloads"
         self._nav_counts = {"downloads": 0, "captures": 0}
         self._toast_after = None
+        self._force_quit = False
+        self._tray_hint_shown = False
         # Önceki oturumda tamamlanan/hatalı görevler için açılışta tekrar
         # bildirim gönderme; yalnızca bu oturumda bitenleri bildir.
         startup_tasks = manager.snapshot().get("tasks", [])
@@ -151,6 +234,8 @@ class VideoAvciApp(tk.Tk):
             if task.get("status") == "error"
         }
         self._tray_icon = None
+        self._tray_backend = ""
+        self._tray_has_menu = False
         self._last_clipboard = ""
 
         self.title(t("app.title"))
@@ -177,6 +262,7 @@ class VideoAvciApp(tk.Tk):
         self.after(120, self._drain_queue)
         self.after(500, self._poll)
         self.after(1500, self._poll_clipboard)
+        self.after(450, self._maybe_show_welcome)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
     # ------------------------------------------------------------------ pencere
@@ -229,7 +315,17 @@ class VideoAvciApp(tk.Tk):
             highlightthickness=1,
             highlightbackground=BORDER,
         )
-        self.stats_label.pack(side="right", anchor="n")
+        self.stats_label.pack(side="right", anchor="n", padx=(0, 10))
+
+        self.help_button = make_button(
+            self.header,
+            t("help.button"),
+            self.show_help,
+            kind="ghost",
+            size=9,
+            bg=BG,
+        )
+        self.help_button.pack(side="right", anchor="n")
 
         self.header_sep = tk.Frame(self.main, bg=BORDER, height=1)
         self.header_sep.pack(fill="x", padx=26, pady=(16, 0))
@@ -238,7 +334,7 @@ class VideoAvciApp(tk.Tk):
             self.main,
             bg=RED_SOFT,
             highlightthickness=1,
-            highlightbackground="#5a2836",
+            highlightbackground=BORDER_LIGHT,
         )
         banner_inner = tk.Frame(self.banner, bg=RED_SOFT)
         banner_inner.pack(fill="x", padx=14, pady=9)
@@ -246,7 +342,7 @@ class VideoAvciApp(tk.Tk):
             banner_inner,
             text="",
             bg=RED_SOFT,
-            fg="#ffb3bf",
+            fg=RED,
             font=font(9),
             anchor="w",
             justify="left",
@@ -324,7 +420,7 @@ class VideoAvciApp(tk.Tk):
             inner,
             text=t("sidebar.menu"),
             bg=SIDEBAR,
-            fg="#59647a",
+            fg=theme.SIDEBAR_MUTED,
             font=font(7, "bold"),
             anchor="w",
         ).pack(fill="x", padx=6, pady=(0, 8))
@@ -369,11 +465,17 @@ class VideoAvciApp(tk.Tk):
 
         tk.Frame(inner, bg=SIDEBAR).pack(fill="both", expand=True)
 
-        api_card = tk.Frame(inner, bg=BG_SOFT, highlightthickness=1, highlightbackground=BORDER)
+        api_card = tk.Frame(
+            inner,
+            bg=BG_SOFT,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            cursor="hand2",
+        )
         api_card.pack(fill="x", pady=(0, 12))
-        api_inner = tk.Frame(api_card, bg=BG_SOFT)
+        api_inner = tk.Frame(api_card, bg=BG_SOFT, cursor="hand2")
         api_inner.pack(fill="x", padx=11, pady=9)
-        dot_row = tk.Frame(api_inner, bg=BG_SOFT)
+        dot_row = tk.Frame(api_inner, bg=BG_SOFT, cursor="hand2")
         dot_row.pack(fill="x")
         self.api_dot = tk.Canvas(dot_row, width=9, height=9, bg=BG_SOFT, highlightthickness=0, bd=0)
         self.api_dot.pack(side="left", pady=(3, 0))
@@ -387,20 +489,33 @@ class VideoAvciApp(tk.Tk):
             anchor="w",
         )
         self.api_label.pack(side="left", padx=(7, 0))
-        tk.Label(
+        self.api_status_label = tk.Label(
             api_inner,
-            text=f"{API_HOST}:{API_PORT}",
+            text=t("bridge.connected"),
+            bg=BG_SOFT,
+            fg=GREEN,
+            font=font(9, "bold"),
+            anchor="w",
+        )
+        self.api_status_label.pack(fill="x", pady=(3, 0))
+        self.api_hint_label = tk.Label(
+            api_inner,
+            text=t("bridge.help"),
             bg=BG_SOFT,
             fg=MUTED,
-            font=mono(8),
+            font=font(8),
             anchor="w",
-        ).pack(fill="x", pady=(3, 0))
+        )
+        self.api_hint_label.pack(fill="x", pady=(2, 0))
+
+        for widget in (api_card, api_inner, dot_row, self.api_dot, self.api_label, self.api_status_label, self.api_hint_label):
+            widget.bind("<Button-1>", lambda _event: self.show_page("extension"))
 
         tk.Label(
             inner,
             text=f"v{VERSION}  ·  Linux",
             bg=SIDEBAR,
-            fg="#4d5669",
+            fg=theme.SIDEBAR_MUTED,
             font=font(8),
             anchor="center",
         ).pack(fill="x")
@@ -413,7 +528,7 @@ class VideoAvciApp(tk.Tk):
         self.bind("<Control-n>", lambda _event: self._focus_url())
         self.bind("<Control-l>", lambda _event: self._focus_url())
         self.bind("<Control-o>", lambda _event: self.open_download_folder())
-        self.bind("<Control-q>", lambda _event: self.on_close())
+        self.bind("<Control-q>", lambda _event: self.quit_app())
         self.bind("<F5>", lambda _event: self.refresh_now())
 
     def _on_mousewheel(self, event):
@@ -442,41 +557,174 @@ class VideoAvciApp(tk.Tk):
             self.toast(t("toast.folder_open_failed", error=exc), "error")
 
     def _start_tray(self) -> None:
+        if self._tray_icon is not None:
+            return
+
+        def action_show():
+            self.post(self._show_from_tray)
+
+        def action_open_folder():
+            self.post(self.open_download_folder)
+
+        def action_pause_all():
+            try:
+                self.manager.pause_all()
+            except Exception:
+                log.exception("Tepsi: tümünü duraklatma başarısız")
+            self.post(self.refresh_now)
+
+        def action_resume_all():
+            try:
+                self.manager.resume_all()
+            except Exception:
+                log.exception("Tepsi: tümünü sürdürme başarısız")
+            self.post(self.refresh_now)
+
+        def action_quit():
+            self._force_quit = True
+            self.post(self.on_close)
+
+        actions = {
+            "show": action_show,
+            "open_folder": action_open_folder,
+            "pause_all": action_pause_all,
+            "resume_all": action_resume_all,
+            "quit": action_quit,
+        }
+        menu_items = [
+            ("show", t("tray.show")),
+            ("open_folder", t("tray.open_folder")),
+            None,
+            ("pause_all", t("tray.pause_all")),
+            ("resume_all", t("tray.resume_all")),
+            None,
+            ("quit", t("tray.quit")),
+        ]
+        icon_path = PROJECT_DIR / "assets" / "icon.png"
+
+        # 1) Yerel StatusNotifierItem: masaüstü paneliyle doğrudan D-Bus
+        # üzerinden konuşur; KDE Plasma ve GNOME'da menülü çalışır.
+        if native_tray_available():
+            tray = None
+            try:
+                tray = NativeSystemTray(
+                    APP_NAME,
+                    icon_path,
+                    menu_items,
+                    actions,
+                    subtitle=t("app.subtitle"),
+                )
+                tray.start()
+                self._tray_icon = tray
+                self._tray_backend = tray.backend_name
+                self._tray_has_menu = tray.has_menu
+                log.info("Sistem tepsisi başlatıldı (%s)", self._tray_backend)
+                return
+            except Exception as exc:
+                log.info("StatusNotifierItem kullanılamadı, pystray denenecek: %s", exc)
+                if tray is not None:
+                    try:
+                        tray.stop()
+                    except Exception:
+                        pass
+
+        # 2) pystray yedeği (AppIndicator, Gtk.StatusIcon veya XEmbed).
         if not TRAY_AVAILABLE:
             return
         try:
-            icon_path = PROJECT_DIR / "assets" / "icon.png"
             image = PILImage.open(icon_path)
 
             def on_show(icon, item):
-                self.after(0, self._show_from_tray)
+                action_show()
+
+            def on_open_folder(icon, item):
+                action_open_folder()
+
+            def on_pause_all(icon, item):
+                action_pause_all()
+
+            def on_resume_all(icon, item):
+                action_resume_all()
 
             def on_quit(icon, item):
-                icon.stop()
-                self.after(0, self.on_close)
+                action_quit()
 
             menu = pystray.Menu(
                 pystray.MenuItem(t("tray.show"), on_show, default=True),
-                pystray.MenuItem(t("tray.open_folder"), lambda icon, item: self.after(0, lambda: open_in_file_manager(self.cfg.download_dir))),
+                pystray.MenuItem(t("tray.open_folder"), on_open_folder),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem(t("tray.pause_all"), on_pause_all),
+                pystray.MenuItem(t("tray.resume_all"), on_resume_all),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem(t("tray.quit"), on_quit),
             )
-            self._tray_icon = pystray.Icon("AbrekDownload", image, APP_NAME, menu)
-            threading.Thread(target=self._tray_icon.run, daemon=True).start()
+            icon = pystray.Icon("AbrekDownload", image, APP_NAME, menu)
+            self._tray_icon = icon
+            self._tray_backend = _pystray_backend_name(pystray)
+            self._tray_has_menu = _pystray_has_menu(pystray)
+            threading.Thread(target=icon.run, daemon=True).start()
+            log.info(
+                "Sistem tepsisi başlatıldı (%s, menü=%s)",
+                self._tray_backend,
+                self._tray_has_menu,
+            )
         except Exception:
+            self._tray_icon = None
+            self._tray_backend = ""
+            self._tray_has_menu = False
             log.exception("Sistem tepsisi başlatılamadı")
 
     def _show_from_tray(self) -> None:
         try:
             self.deiconify()
+            self.state("normal")
             self.lift()
             self.focus_force()
         except tk.TclError:
             pass
 
+    def _notify_background_running(self) -> None:
+        if self._tray_hint_shown:
+            return
+        self._tray_hint_shown = True
+        if not shutil.which("notify-send"):
+            return
+        try:
+            subprocess.Popen(
+                [
+                    "notify-send",
+                    "-a",
+                    APP_NAME,
+                    APP_NAME,
+                    t("tray.background_running"),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            log.debug("Tepsi bildirimi gönderilemedi", exc_info=True)
+
+    def _maybe_show_welcome(self) -> None:
+        if self._closing:
+            return
+        if bool(self.cfg.get("onboarded", False)):
+            return
+        try:
+            WelcomeDialog(self, self)
+        except Exception:
+            log.exception("Karşılama penceresi açılamadı")
+
+    def show_help(self) -> None:
+        try:
+            show_quick_guide(self, self)
+        except Exception:
+            log.exception("Yardım penceresi açılamadı")
+
     def _stop_tray(self) -> None:
         icon = self._tray_icon
         self._tray_icon = None
+        self._tray_backend = ""
+        self._tray_has_menu = False
         if icon is not None:
             try:
                 icon.stop()
@@ -507,7 +755,7 @@ class VideoAvciApp(tk.Tk):
     def _paint_nav(self) -> None:
         for key, widgets in self.nav_rows.items():
             active = key == self._active_page
-            bg = "#151c2a" if active else SIDEBAR
+            bg = theme.SIDEBAR_ACTIVE if active else SIDEBAR
             for name in ("row", "content", "icon", "text", "badge"):
                 widgets[name].configure(bg=bg)
             widgets["accent"].configure(bg=ACCENT if active else SIDEBAR)
@@ -533,7 +781,7 @@ class VideoAvciApp(tk.Tk):
     def _nav_hover(self, key: str, entering: bool) -> None:
         if key == self._active_page:
             return
-        bg = "#10141d" if entering else SIDEBAR
+        bg = theme.SIDEBAR_HOVER if entering else SIDEBAR
         widgets = self.nav_rows[key]
         for name in ("row", "content", "icon", "text", "badge"):
             widgets[name].configure(bg=bg)
@@ -704,13 +952,16 @@ class VideoAvciApp(tk.Tk):
     def _paint_api_status(self, ok: bool) -> None:
         self.api_dot.delete("all")
         self.api_dot.create_oval(0, 0, 8, 8, fill=GREEN if ok else RED, outline="")
-        self.api_label.configure(text=t("bridge.title") if ok else t("bridge.down"))
-        self.api_label.configure(fg=TEXT_DIM if ok else RED)
+        self.api_label.configure(text=t("bridge.title"))
+        self.api_status_label.configure(
+            text=t("bridge.connected") if ok else t("bridge.disconnected"),
+            fg=GREEN if ok else RED,
+        )
 
     def _update_banner(self) -> None:
         if self.server_error:
             self.banner_label.configure(
-                text=t("bridge.banner_error", error=self.server_error, port=API_PORT)
+                text=t("bridge.banner_error", error=self.server_error)
             )
             self.banner.pack(fill="x", padx=26, pady=(12, 0), before=self.content)
         else:
@@ -828,7 +1079,8 @@ class VideoAvciApp(tk.Tk):
         if task is None or not task.filepath or not Path(task.filepath).exists():
             self.toast(t("toast.file_missing_warn"), "warning")
             return
-        if not shutil.which("ffmpeg"):
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
             self.toast(t("toast.audio_no_ffmpeg"), "error")
             return
         src = Path(task.filepath)
@@ -841,7 +1093,7 @@ class VideoAvciApp(tk.Tk):
         def worker():
             try:
                 subprocess.run(
-                    ["ffmpeg", "-y", "-i", str(src), "-vn", "-acodec", "libmp3lame", "-q:a", "2", str(dst)],
+                    [ffmpeg, "-y", "-i", str(src), "-vn", "-acodec", "libmp3lame", "-q:a", "2", str(dst)],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=True,
@@ -856,6 +1108,10 @@ class VideoAvciApp(tk.Tk):
         if self.manager.move_task(task_id, direction):
             self.refresh_now()
 
+    def set_priority(self, task_id: str, priority: str) -> None:
+        if self.manager.set_priority(task_id, priority):
+            self.refresh_now()
+
     def show_task_details(self, task_id: str) -> None:
         task = self.manager.get_task(task_id)
         if task is None:
@@ -866,14 +1122,7 @@ class VideoAvciApp(tk.Tk):
         task = self.manager.get_task(task_id)
         if task is None:
             return
-        data = task.snapshot()
-        error = str(data.get("error") or "")
-        log_tail = str(data.get("log_tail") or "")
-        suggestion = diagnose_error(error, log_tail)
-        show_details_dialog(self, data)
-        # Teşhis önerisini toast ile de göster (pencere zaten açık).
-        if suggestion:
-            self.toast(suggestion, "info")
+        show_details_dialog(self, task.snapshot())
 
     # ------------------------------------------------------------------ yakalananlar
     def download_capture(self, capture_id: str) -> None:
@@ -909,9 +1158,9 @@ class VideoAvciApp(tk.Tk):
     # ------------------------------------------------------------------ bildirim
     def toast(self, text: str, kind: str = "info") -> None:
         palette = {
-            "success": (theme.GREEN_SOFT, theme.GREEN, "#2b6a54"),
-            "error": (RED_SOFT, "#ff9aa8", "#5a2836"),
-            "warning": (theme.YELLOW_SOFT, YELLOW, "#5c4724"),
+            "success": (theme.GREEN_SOFT, theme.GREEN, BORDER_LIGHT),
+            "error": (RED_SOFT, RED, BORDER_LIGHT),
+            "warning": (theme.YELLOW_SOFT, YELLOW, BORDER_LIGHT),
             "info": (CARD_ALT, TEXT, BORDER_LIGHT),
         }
         bg, fg, border = palette.get(kind, palette["info"])
@@ -950,9 +1199,29 @@ class VideoAvciApp(tk.Tk):
         self.after(120, self._drain_queue)
 
     # ------------------------------------------------------------------ kapatma
+    def quit_app(self) -> None:
+        """Sistem tepsisine gizlenmeden uygulamayı tamamen kapat."""
+        self._force_quit = True
+        self.on_close()
+
     def on_close(self) -> None:
         if self._closing:
             return
+        if should_hide_to_tray(
+            force_quit=self._force_quit,
+            tray_icon=self._tray_icon,
+            tray_has_menu=self._tray_has_menu,
+            close_to_tray=bool(self.cfg.get("close_to_tray", False)),
+        ):
+            # Pencere gizlenir; indirmeler ve yerel köprü arka planda çalışmaya
+            # devam eder. Tepsideki "Çıkış" veya Ctrl+Q gerçekten kapatır.
+            try:
+                self.withdraw()
+            except tk.TclError:
+                pass
+            else:
+                self._notify_background_running()
+                return
         self._closing = True
         self.title(t("app.closing"))
         try:
@@ -997,14 +1266,26 @@ def acquire_instance_lock():
 
 
 def queue_url_via_api(url: str) -> bool:
-    """Çalışan uygulamaya bağlantıyı yerel API üzerinden gönderir."""
+    """Çalışan uygulamaya bağlantıyı yerel API üzerinden gönderir.
+
+    Yapılandırılmış bir erişim tokeni varsa ``X-Abrek-Token`` başlığıyla
+    gönderilir; böylece token korumalı yeni kurulumlarda ikinci örnek
+    bağlantıyı kuyruğa ekleyebilir.
+    """
     import urllib.request
 
+    try:
+        token = str(Config().get("api_token", "") or "").strip()
+    except Exception:
+        token = ""
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-Abrek-Token"] = token
     payload = json.dumps({"url": url}).encode("utf-8")
     request = urllib.request.Request(
         f"http://{API_HOST}:{API_PORT}/api/download",
         data=payload,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     try:

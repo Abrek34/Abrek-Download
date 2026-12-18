@@ -567,12 +567,21 @@ class FileStreamProbeTests(unittest.TestCase):
 class FinalMediaValidationTests(unittest.TestCase):
     def setUp(self):
         self.manager = DownloadManager.__new__(DownloadManager)
-        self.manager._log_callback = lambda _task_id: (lambda _message: None)
+        self.logs: list[str] = []
+        self.manager._log_callback = lambda _task_id: self.logs.append
+        self.manager.config = SimpleNamespace(
+            get=lambda key, default=None: False if key == "allow_silent_video" else default
+        )
         self.path = "/tmp/abrek-test-video.mp4"
 
     @staticmethod
     def task(kind="page", quality="best", url="https://x.test/video"):
         return SimpleNamespace(id="task-1", kind=kind, quality=quality, url=url)
+
+    def set_silent_allowed(self, value: bool) -> None:
+        self.manager.config = SimpleNamespace(
+            get=lambda key, default=None: value if key == "allow_silent_video" else default
+        )
 
     def validate(self, streams, task):
         with mock.patch.object(
@@ -618,6 +627,64 @@ class FinalMediaValidationTests(unittest.TestCase):
 
     def test_missing_ffprobe_does_not_block(self):
         self.validate(None, self.task())
+
+    def test_silent_page_video_is_accepted_when_enabled(self):
+        self.set_silent_allowed(True)
+        self.validate((True, False), self.task(kind="page"))
+        self.assertTrue(any("Sessiz video kabul edildi" in line for line in self.logs))
+
+    def test_silent_hls_and_dash_video_are_accepted_when_enabled(self):
+        self.set_silent_allowed(True)
+        for kind in ("hls", "dash"):
+            with self.subTest(kind=kind):
+                self.validate((True, False), self.task(kind=kind))
+
+    def test_silent_direct_video_is_accepted_when_enabled(self):
+        self.set_silent_allowed(True)
+        self.validate((True, False), self.task(kind="direct"))
+        self.assertTrue(any("Sessiz video kabul edildi" in line for line in self.logs))
+
+    def test_silent_setting_still_requires_video_stream(self):
+        self.set_silent_allowed(True)
+        for kind in ("page", "hls", "dash"):
+            with self.subTest(kind=kind):
+                with self.assertRaises(PermanentDownloadError) as context:
+                    self.validate((False, True), self.task(kind=kind))
+                self.assertIn("görüntü", str(context.exception))
+
+    def test_silent_setting_still_rejects_media_less_output(self):
+        self.set_silent_allowed(True)
+        with self.assertRaises(PermanentDownloadError):
+            self.validate((False, False), self.task(kind="direct"))
+
+    def test_silent_setting_never_relaxes_audio_quality(self):
+        self.set_silent_allowed(True)
+        with self.assertRaises(PermanentDownloadError):
+            self.validate((True, False), self.task(kind="page", quality="audio"))
+        with self.assertRaises(PermanentDownloadError):
+            self.validate((True, False), self.task(kind="direct", quality="audio"))
+
+
+class ManagerHealthTests(unittest.TestCase):
+    def _health(self, token: str) -> dict:
+        manager = SimpleNamespace(
+            stats=lambda: {"total_downloads": 0},
+            ytdlp_version=lambda: "test",
+            config=SimpleNamespace(
+                download_dir="/tmp",
+                get=lambda key, default=None: token if key == "api_token" else default,
+            ),
+        )
+        return DownloadManager.health(manager)
+
+    def test_health_reports_token_required_without_leaking_token(self):
+        required = self._health("çok-gizli-token")
+        self.assertTrue(required["token_required"])
+        self.assertNotIn("api_token", required)
+        self.assertNotIn("çok-gizli-token", str(required))
+
+        legacy = self._health("")
+        self.assertFalse(legacy["token_required"])
 
 
 class FindCombinedStreamProbeTests(unittest.TestCase):
@@ -955,3 +1022,160 @@ class VideoOnlyDownloadTests(unittest.TestCase):
             any(item.endswith("%(title).100B [%(id).40B].video.%(ext)s") for item in command)
         )
         self.assertNotIn("--merge-output-format", command)
+
+
+class QueuePersistenceTests(unittest.TestCase):
+    """Kuyruk durum değişiklikleri (tamamlandı/hata/toplu ekleme) diske yazılmalı."""
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.queue_file = Path(self.tempdir.name) / "queue.json"
+        self.captures_file = Path(self.tempdir.name) / "captures.json"
+        for name, value in (
+            ("QUEUE_FILE", self.queue_file),
+            ("CAPTURES_FILE", self.captures_file),
+        ):
+            patcher = mock.patch(f"core.manager.{name}", value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        manager = DownloadManager.__new__(DownloadManager)
+        manager.lock = threading.RLock()
+        manager.tasks = {}
+        manager.captures = []
+        manager.controllers = {}
+        manager.active_ids = set()
+        manager.threads = {}
+        manager.pause_requested = set()
+        manager.cancel_requested = set()
+        manager._wake = threading.Event()
+        manager._last_save = 0.0
+        manager._shutting_down = False
+        manager._finish_action_done = True
+        values = {
+            "download_dir": self.tempdir.name,
+            "default_quality": "best",
+            "history_limit": 200,
+            "auto_retry": False,
+            "shutdown_on_finish": "none",
+            "max_concurrent": 2,
+        }
+        manager.config = SimpleNamespace(
+            download_dir=Path(self.tempdir.name),
+            get=lambda key, default=None: values.get(key, default),
+        )
+        manager._cleanup_parts = mock.Mock()
+        manager._prepare_av_pair = mock.Mock()
+        self.manager = manager
+
+    def saved_tasks(self):
+        return json.loads(self.queue_file.read_text(encoding="utf-8"))
+
+    def test_completed_task_is_persisted(self):
+        task = DownloadTask(
+            url="https://site.test/watch/1",
+            kind="page",
+            status="downloading",
+        )
+        self.manager.tasks[task.id] = task
+        self.manager.active_ids.add(task.id)
+        output = Path(self.tempdir.name) / "done.mp4"
+        output.write_bytes(b"media")
+        self.manager._run_primary = lambda *_args: str(output)
+
+        self.manager._run_task(task.id)
+
+        saved = self.saved_tasks()
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["id"], task.id)
+        self.assertEqual(saved[0]["status"], "completed")
+        self.assertEqual(saved[0]["filepath"], str(output))
+        self.assertEqual(saved[0]["progress"], 100.0)
+
+    def test_failed_task_error_is_persisted(self):
+        task = DownloadTask(
+            url="https://site.test/watch/1",
+            kind="page",
+            status="downloading",
+        )
+        self.manager.tasks[task.id] = task
+        self.manager.active_ids.add(task.id)
+        self.manager._run_primary = mock.Mock(
+            side_effect=PermanentDownloadError(
+                "HTTP Error 404: Not Found", code="http_404"
+            )
+        )
+        self.manager._should_try_fallback = mock.Mock(return_value=False)
+
+        self.manager._run_task(task.id)
+
+        saved = self.saved_tasks()
+        self.assertEqual(saved[0]["status"], "error")
+        self.assertIn("404", saved[0]["error"])
+
+    def test_add_urls_is_persisted(self):
+        added, duplicate, invalid = self.manager.add_urls(
+            ["https://site.test/watch/1", "ftp://site.test/a.mp4"]
+        )
+        self.assertEqual((added, duplicate, invalid), (1, 0, 1))
+        saved = self.saved_tasks()
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["url"], "https://site.test/watch/1")
+        self.assertEqual(saved[0]["status"], "queued")
+
+    def test_load_drops_stale_subtitle_and_embed_tasks_and_captures(self):
+        self.queue_file.write_text(
+            json.dumps(
+                [
+                    DownloadTask(
+                        url="https://site.test/watch/1",
+                        kind="page",
+                        status="error",
+                    ).to_dict(),
+                    DownloadTask(
+                        url="https://cdn.test/hls/film.mp4/txt/sublist_aud1.txt?s=abc",
+                        kind="hls",
+                        status="error",
+                    ).to_dict(),
+                    DownloadTask(
+                        url="https://hdfilmcehennemi.mobi/video/embed/TIJIhICXkXL/kn/",
+                        kind="direct",
+                        status="error",
+                    ).to_dict(),
+                ]
+            ),
+            encoding="utf-8",
+        )
+        self.captures_file.write_text(
+            json.dumps(
+                [
+                    Capture(
+                        url="https://cdn.test/hls/film.mp4/txt/master.txt?s=abc",
+                        kind="hls",
+                    ).to_dict(),
+                    Capture(
+                        url="https://cdn.test/hls/film.mp4/txt/sublist_aud1.txt?s=abc",
+                        kind="hls",
+                    ).to_dict(),
+                    Capture(
+                        url="https://hdfilmcehennemi.mobi/video/embed/TIJIhICXkXL/kn/",
+                        kind="direct",
+                    ).to_dict(),
+                ]
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch(
+            "core.manager.PARTS_DIR", Path(self.tempdir.name) / "parts"
+        ):
+            self.manager._load()
+
+        self.assertEqual(
+            [task.url for task in self.manager.tasks.values()],
+            ["https://site.test/watch/1"],
+        )
+        self.assertEqual(
+            [capture.url for capture in self.manager.captures],
+            ["https://cdn.test/hls/film.mp4/txt/master.txt?s=abc"],
+        )

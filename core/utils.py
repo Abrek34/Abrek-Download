@@ -13,7 +13,7 @@ import unicodedata
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 from .errors import is_transient
 
@@ -175,6 +175,75 @@ def url_extension(url: str) -> str:
         return ""
 
 
+JUNK_CAPTURE_URL_RE = re.compile(
+    r"/cdn-cgi/"
+    r"|[/?&](?:rum|beacon|telemetry|analytics|collect|pagead|liverail)(?:[/.?&=]|$)"
+    r"|/log(?:\?|$)"
+    r"|/gen_204(?:\?|$)"
+    r"|/api/stats(?:\?|/|$)"
+    r"|/ptracking(?:\?|$)"
+    r"|facebook\.com/tr(?:\?|$)",
+    re.IGNORECASE,
+)
+
+# Altyazı listeleri (ör. HLS sitesindeki ``sublist_aud1.txt``) ve altyazı
+# dosyaları video değildir; yakalama listesini doldurmamalıdır.
+SUBTITLE_CAPTURE_PATH_RE = re.compile(
+    r"(?:^|[/_.-])(?:sublist|subtitles?|captions?|vtt|srt|ass|ssa)(?:[/_.-]|$)",
+    re.IGNORECASE,
+)
+
+# Oynatıcı embed sayfaları (HTML) medya dosyası değildir. Uzantısı gerçek
+# medya/manifest olan adresler bu kapsamda sayılmaz.
+EMBED_PAGE_PATH_RE = re.compile(r"/embed(?:/|$)", re.IGNORECASE)
+
+JUNK_CAPTURE_HOSTS = (
+    "google-analytics.com",
+    "googletagmanager.com",
+    "doubleclick.net",
+    "googleadservices.com",
+    "googlesyndication.com",
+    "scorecardresearch.com",
+    "hotjar.com",
+    "clarity.ms",
+    "sentry.io",
+    "mixpanel.com",
+    "segment.io",
+    "segment.com",
+    "amplitude.com",
+    "mc.yandex.ru",
+    "mc.yandex.com",
+    "nr-data.net",
+    "datadoghq.com",
+    "bugsnag.com",
+    "newrelic.com",
+    "bat.bing.com",
+    "connect.facebook.net",
+)
+
+
+def is_junk_capture_url(url: str) -> bool:
+    """Reklam, analitik, altyazı ve embed sayfası gibi video olmayan adresleri tanır."""
+    text = str(url or "").strip()
+    if not text:
+        return False
+    if JUNK_CAPTURE_URL_RE.search(text):
+        return True
+    try:
+        parsed = urlparse(text)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or ""
+    except ValueError:
+        return False
+    if SUBTITLE_CAPTURE_PATH_RE.search(path):
+        return True
+    if EMBED_PAGE_PATH_RE.search(path) and url_extension(text) not in (
+        MEDIA_EXTENSIONS | AUDIO_EXTENSIONS | MANIFEST_EXTENSIONS
+    ):
+        return True
+    return any(host == item or host.endswith("." + item) for item in JUNK_CAPTURE_HOSTS)
+
+
 def is_manifest_url(url: str) -> bool:
     return url_extension(url) in MANIFEST_EXTENSIONS
 
@@ -331,6 +400,44 @@ def strip_ansi(text: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*m", "", text or "")
 
 
+_LONG_URL_RE = re.compile(r"https?://[^\s<>'\"]+")
+_LONG_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_+/=%\-])([A-Za-z0-9_+/=%\-]{64,})(?![A-Za-z0-9_+/=%\-])"
+)
+
+
+def shorten_error_text(text: str) -> str:
+    """Hata metnindeki çok uzun URL ve belirteçleri okunur biçimde kısaltır."""
+    value = str(text or "")
+
+    def shorten_url(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        trailing = ""
+        while raw and raw[-1] in ".,;:)]}":
+            trailing = raw[-1] + trailing
+            raw = raw[:-1]
+        if len(raw) <= 96:
+            return match.group(0)
+        try:
+            parts = urlsplit(raw)
+            base = f"{parts.scheme}://{parts.netloc}"
+            path = parts.path or ""
+            if len(path) > 24:
+                path = path[:21] + "…"
+            short = base + path + ("?…" if parts.query else "")
+        except ValueError:
+            short = raw[:40] + "…"
+        return short + trailing
+
+    def shorten_token(match: re.Match[str]) -> str:
+        token = match.group(1)
+        return token[:10] + "…" + token[-4:]
+
+    value = _LONG_URL_RE.sub(shorten_url, value)
+    value = _LONG_TOKEN_RE.sub(shorten_token, value)
+    return value
+
+
 def clean_error(text: str, limit: int = 500) -> str:
     text = strip_ansi(text or "")
     lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -341,7 +448,97 @@ def clean_error(text: str, limit: int = 500) -> str:
     message = preferred[-1] if preferred else lines[-1]
     if message.startswith("ERROR:"):
         message = message[6:].strip()
+    message = shorten_error_text(message)
     return message[:limit]
+
+
+_SENSITIVE_PARAMS = {
+    "token", "sig", "signature", "expires", "expire", "key", "auth", "authorization",
+    "password", "passwd", "pwd", "session", "sessionid", "sid", "cookie",
+    "hdnts", "hdnea", "policy", "secret", "credential", "credentials",
+    "access_token", "refresh_token", "id_token", "api_key", "apikey",
+    "key-pair-id", "x-amz-signature", "x-amz-credential",
+    "x-amz-security-token", "x-goog-signature", "x-goog-credential",
+}
+_SENSITIVE_PARAM_SUFFIXES = ("_token", "_key", "_sig", "_signature", "_secret", "_password")
+_SENSITIVE_HEADER_RE = re.compile(
+    r"(?im)^(\s*(?:proxy-)?(?:authorization|cookie|x-abrek-token|x-api-key)\s*[:=]\s*).+$"
+)
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>'\"\])]+")
+
+
+def _is_sensitive_param(name: str) -> bool:
+    key = str(name or "").strip().lower()
+    return key in _SENSITIVE_PARAMS or key.endswith(_SENSITIVE_PARAM_SUFFIXES)
+
+
+def redact_url(url: str, max_length: int = 0) -> str:
+    """URL içindeki kullanıcı bilgisi ve hassas sorgu parametrelerini maskeler.
+
+    İmzalı CDN bağlantıları (token, sig, expires, hdnts...), oturum çerezleri
+    ve proxy kimlik bilgileri günlüklere düz metin olarak yazılmamalıdır.
+    """
+    text = str(url or "").strip()
+    try:
+        parts = urlsplit(text)
+        netloc = parts.netloc
+        if parts.username is not None or parts.password is not None:
+            host = parts.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            port = ""
+            try:
+                port = f":{parts.port}" if parts.port else ""
+            except ValueError:
+                port = ""
+            netloc = f"***@{host}{port}" if netloc else netloc
+            parts = parts._replace(netloc=netloc)
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+        if pairs and any(_is_sensitive_param(key) for key, _value in pairs):
+            redacted = [
+                (key, "***" if _is_sensitive_param(key) else value)
+                for key, value in pairs
+            ]
+            parts = parts._replace(query=urlencode(redacted, doseq=True, safe="*"))
+        result = urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+    except ValueError:
+        result = text
+    if max_length and len(result) > max_length:
+        result = result[: max(0, max_length - 1)] + "…"
+    return result
+
+
+def redact_text(text: str, max_length: int = 0) -> str:
+    """Serbest metin içindeki URL'leri ve hassas başlık satırlarını maskeler."""
+    value = str(text or "")
+    value = _URL_IN_TEXT_RE.sub(lambda match: redact_url(match.group(0)), value)
+    value = _SENSITIVE_HEADER_RE.sub(lambda match: match.group(1) + "***", value)
+    if max_length and len(value) > max_length:
+        value = value[:max_length]
+    return value
+
+
+_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".svg", ".avif", ".ico", ".tiff"}
+_DOCUMENT_EXTENSIONS = {
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".md",
+    ".epub", ".zip", ".rar", ".7z", ".tar", ".gz", ".srt", ".vtt", ".ass",
+}
+
+
+def media_category(path_or_url: str | Path) -> str:
+    """Dosyayı türüne göre klasör adına eşler (Video, Audio, Images, ...)."""
+    text = str(path_or_url or "")
+    ext = url_extension(text) or os.path.splitext(text)[1].lower()
+    ext = ext.lower()
+    if ext in MEDIA_EXTENSIONS:
+        return "Video"
+    if ext in AUDIO_EXTENSIONS:
+        return "Audio"
+    if ext in _IMAGE_EXTENSIONS:
+        return "Images"
+    if ext in _DOCUMENT_EXTENSIONS:
+        return "Documents"
+    return "Other"
 
 
 def parse_eta_text(value: str | None) -> int:
@@ -465,26 +662,65 @@ def is_transient_error(value: BaseException | str | None) -> bool:
     return is_transient(value)
 
 
+def parse_xml_safe(text: str):
+    """DTD/ENTITY bildirimlerini reddederek XML kök öğesini döner.
+
+    MPD gibi dış kaynaklı XML belgelerinde varlık genişletme saldırıları
+    (``billion laughs``) ve dış varlık tanımları kabul edilmez. Geçersiz veya
+    reddedilen belgelerde ``None`` döner.
+    """
+    if not text:
+        return None
+    lowered = text.lower()
+    if "<!doctype" in lowered or "<!entity" in lowered:
+        return None
+    from xml.etree import ElementTree
+
+    try:
+        return ElementTree.fromstring(text)
+    except ElementTree.ParseError:
+        return None
+
+
 def diagnose_error(error: str, log_tail: str = "") -> str:
     """Hata metnine göre kullanıcıya yönelik kısa bir öneri döner."""
-    text = (error or "").lower() + "\\n" + (log_tail or "").lower()
+    from .binaries import find_ffmpeg
+    from .i18n import t
+
+    text = (error or "").lower() + "\n" + (log_tail or "").lower()
     if "403" in text or "forbidden" in text:
-        return "Erişim reddedildi (403). Çerez/tarayıcı oturumu veya referer gerekli olabilir; ayarlardan çerez tarayıcısı seçin."
-    if "404" in text or "not found" in text:
-        return "Kaynak bulunamadı (404). Bağlantı süresi dolmuş olabilir; sayfayı yenileyip yeniden yakalayın."
-    if "429" in text or "too many" in text:
-        return "Çok fazla istek (429). Birkaç dakika bekleyip yeniden deneyin; eşzamanlılığı düşürün."
-    if "drm" in text or "encrypted" in text:
-        return "İçerik DRM ile korumalı; indirilemez."
-    if "disk" in text or "no space" in text or "enospc" in text:
-        return "Disk alanı yetersiz. İndirme klasörünü değiştirin veya yer açın."
+        return t("diagnose.403")
     if "ffmpeg" in text:
-        return "ffmpeg bulunamadı veya hata verdi. ffmpeg kurun: sudo pacman -S ffmpeg"
+        # Yedek indirme denemeleri hata metninde sıkça "FFmpeg" geçirir;
+        # ffmpeg kurulu olduğu hâlde kullanıcıya "ffmpeg eksik" demek yanlış
+        # yönlendirir. Yalnızca gerçekten eksikse ya da açıkça kurulum
+        # gerektiği belirtiliyorsa ffmpeg önerisini göster.
+        ffmpeg_missing = not find_ffmpeg()
+        explicitly_required = any(
+            phrase in text
+            for phrase in (
+                "ffmpeg bulunamadı",
+                "ffmpeg not found",
+                "ffmpeg gerekli",
+                "ffmpeg is required",
+                "ffmpeg başlatılamadı",
+            )
+        )
+        if ffmpeg_missing or explicitly_required:
+            return t("diagnose.ffmpeg")
+    if "404" in text or "not found" in text:
+        return t("diagnose.404")
+    if "429" in text or "too many" in text:
+        return t("diagnose.429")
+    if "drm" in text or "encrypted" in text:
+        return t("diagnose.drm")
+    if "disk" in text or "no space" in text or "enospc" in text:
+        return t("diagnose.disk")
     if "network" in text or "connection" in text or "timeout" in text:
-        return "Ağ/zaman aşımı. Bağlantıyı kontrol edin; uygulama otomatik yeniden deneyecek."
+        return t("diagnose.network")
     if "private" in text or "login" in text:
-        return "Video özel/oturum gerektiriyor. Çerez tarayıcısı ayarlayın."
-    return "Ayrıntılar için günlük kaydını inceleyin; 'Yeniden dene' ile tekrar deneyin."
+        return t("diagnose.private")
+    return t("diagnose.generic")
 
 def file_size(path: str | Path | None) -> int:
     try:

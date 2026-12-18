@@ -8,8 +8,10 @@ import threading
 import tkinter as tk
 import urllib.error
 import urllib.request
+from tkinter import messagebox
 
 from core.config import PROJECT_DIR
+from core.firefox_ready import launch_firefox_ready
 from core.i18n import t
 from core.utils import open_path
 
@@ -18,8 +20,6 @@ from .theme import (
     ACCENT_SOFT,
     BG,
     BG_SOFT,
-    BLUE,
-    BLUE_SOFT,
     BORDER,
     CARD,
     GREEN,
@@ -48,6 +48,7 @@ class ExtensionPage(tk.Frame):
         super().__init__(parent, bg=BG)
         self.app = app
         self._testing = False
+        self._launching_firefox = False
         self._build()
 
     # ------------------------------------------------------------------ kurulum
@@ -85,8 +86,11 @@ class ExtensionPage(tk.Frame):
                 t("extension.firefox_step3"),
             ],
             t("extension.firefox_note"),
-            action_label=t("extension.firefox_helper"),
-            action_command=self.open_firefox_helper,
+            action_label=t("extension.firefox_ready"),
+            action_command=self.open_firefox_ready,
+            action_button_name="firefox_ready_button",
+            secondary_label=t("extension.firefox_helper"),
+            secondary_command=self.open_firefox_helper,
         )
         self._build_test_card(content)
         self._build_note(content)
@@ -141,6 +145,9 @@ class ExtensionPage(tk.Frame):
         note: str,
         action_label: str = "",
         action_command=None,
+        action_button_name: str = "",
+        secondary_label: str = "",
+        secondary_command=None,
     ) -> None:
         card = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
         card.pack(fill="x", pady=(0, 14))
@@ -162,6 +169,13 @@ class ExtensionPage(tk.Frame):
 
         path_row = tk.Frame(inner, bg=CARD)
         path_row.pack(fill="x", pady=(12, 10))
+        tk.Label(
+            path_row,
+            text=t("extension.path_label"),
+            bg=CARD,
+            fg=MUTED,
+            font=font(8, "bold"),
+        ).pack(side="left", padx=(0, 10))
         entry = tk.Entry(
             path_row,
             bg=BG_SOFT,
@@ -202,7 +216,7 @@ class ExtensionPage(tk.Frame):
         if action_label and action_command is not None:
             action_row = tk.Frame(inner, bg=CARD)
             action_row.pack(fill="x", pady=(10, 0))
-            make_button(
+            button = make_button(
                 action_row,
                 action_label,
                 action_command,
@@ -210,7 +224,19 @@ class ExtensionPage(tk.Frame):
                 size=9,
                 padx=16,
                 pady=7,
-            ).pack(side="left")
+            )
+            button.pack(side="left")
+            if action_button_name:
+                setattr(self, action_button_name, button)
+            if secondary_label and secondary_command is not None:
+                make_button(
+                    action_row,
+                    secondary_label,
+                    secondary_command,
+                    kind="ghost",
+                    size=8,
+                    bg=CARD,
+                ).pack(side="left", padx=(8, 0))
 
         tk.Label(
             inner,
@@ -275,13 +301,15 @@ class ExtensionPage(tk.Frame):
 
         tk.Label(
             inner,
-            text="http://127.0.0.1:8765/api/health",
+            text=t("extension.test_hint"),
             bg=BG_SOFT,
-            fg="#65708a",
-            font=mono(8),
+            fg=MUTED,
+            font=font(8),
             anchor="w",
+            justify="left",
+            wraplength=760,
             padx=10,
-            pady=6,
+            pady=7,
         ).pack(fill="x", pady=(10, 0))
 
     def _build_note(self, parent: tk.Misc) -> None:
@@ -310,6 +338,51 @@ class ExtensionPage(tk.Frame):
             open_path(path)
         except Exception as exc:
             self.app.toast(t("extension.folder_open_failed", error=exc), "error")
+
+    def open_firefox_ready(self) -> None:
+        if self._launching_firefox:
+            return
+        self._launching_firefox = True
+        button = getattr(self, "firefox_ready_button", None)
+        if button is not None:
+            button.configure(state="disabled", text=t("extension.firefox_ready_starting"))
+
+        def report(message: str) -> None:
+            self.app.post(lambda value=message: self._set_firefox_ready_status(value))
+
+        def worker() -> None:
+            try:
+                addon = launch_firefox_ready(progress=report)
+                self.app.post(lambda: self._finish_firefox_ready(True, addon))
+            except Exception as exc:
+                self.app.post(lambda error=str(exc): self._finish_firefox_ready(False, error))
+
+        threading.Thread(
+            target=worker,
+            name="videoavci-firefox-ready",
+            daemon=True,
+        ).start()
+
+    def _set_firefox_ready_status(self, message: str) -> None:
+        if not self._launching_firefox:
+            return
+        button = getattr(self, "firefox_ready_button", None)
+        if button is not None:
+            button.configure(text=message)
+
+    def _finish_firefox_ready(self, ok: bool, value: str) -> None:
+        self._launching_firefox = False
+        button = getattr(self, "firefox_ready_button", None)
+        if button is not None:
+            button.configure(state="normal", text=t("extension.firefox_ready"))
+        if ok:
+            self.app.toast(t("extension.firefox_ready_opened"), "success")
+        else:
+            self.app.toast(t("extension.firefox_ready_failed_toast", error=value), "error")
+            messagebox.showerror(
+                t("extension.firefox_ready_failed_title"),
+                t("extension.firefox_ready_failed", error=value),
+            )
 
     def open_firefox_helper(self) -> None:
         if not FIREFOX_HELPER.exists():

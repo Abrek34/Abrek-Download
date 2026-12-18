@@ -1,2 +1,5 @@
-yt-dlp>=2026.10.26
+yt-dlp[default]>=2026.10.26
 requests[socks]>=2.31
+imageio-ffmpeg>=0.5.1
+pystray>=0.19.5
+Pillow>=10

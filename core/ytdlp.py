@@ -13,11 +13,11 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from .binaries import ytdlp_ffmpeg_args
 from .config import PARTS_DIR
 from .errors import (
     DownloadError,
     DrmProtectedError,
-    PermanentDownloadError,
     TransientDownloadError,
     error_from_message,
     error_from_os,
@@ -29,12 +29,14 @@ from .utils import (
     cookies_file_path,
     human_duration,
     is_http_url,
+    is_manifest_url,
     is_youtube_url,
     normalize_proxy,
     parse_eta_text,
     parse_number,
     parse_percent,
     parse_speed,
+    sanitize_filename,
     strip_ansi,
 )
 
@@ -53,6 +55,14 @@ class DownloadCanceled(Exception):
 
 
 QUALITY_HEIGHTS = {"2160": 2160, "1440": 1440, "1080": 1080, "720": 720, "480": 480}
+
+
+def _opaque_media_title(title: str) -> bool:
+    """URL belirteci gibi görünen, insan tarafından okunamayan başlıkları sezer."""
+    text = str(title or "").strip()
+    if len(text) < 80 or any(char.isspace() for char in text):
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9_+/=%\-]+", text))
 
 
 def build_format_selector(quality: str) -> str:
@@ -125,7 +135,7 @@ def ytdlp_version() -> str:
         )
         return (result.stdout or result.stderr or "").strip().splitlines()[0]
     except Exception:
-        return "bilinmiyor"
+        return t("ytdlp.unknown")
 
 
 def playlist_entry_url(data: dict, entry: dict) -> str:
@@ -221,7 +231,7 @@ def extract_playlist_info(
             if len(items) > 1:
                 return {
                     "is_playlist": True,
-                    "title": str(data.get("title") or "Oynatma Listesi").strip(),
+                    "title": str(data.get("title") or t("ytdlp.playlist_default_title")).strip(),
                     "items": items,
                 }
     except Exception:
@@ -318,6 +328,15 @@ class YtDlpDownloader:
         referer = (self.task.referer or "").strip().replace("\n", "").replace("\r", "")
         if referer:
             args += ["--add-header", f"Referer:{referer}"]
+        kind = str(getattr(self.task, "kind", "") or "").strip().lower()
+        if kind in {"hls", "dash", "direct"} or is_manifest_url(
+            str(getattr(self.task, "url", "") or "")
+        ):
+            # Bazı CDN/WAF'ler medya listelerine tarayıcı HTML Accept başlığıyla
+            # 404 dönerken ``*/*`` ile normal yanıt verir. yt-dlp'nin generic
+            # ayrıştırıcısı varsayılan olarak HTML Accept gönderdiğinden medya
+            # görevlerinde açıkça gevşek Accept başlığı gönderiyoruz.
+            args += ["--add-header", "Accept:*/*"]
         return args
 
     def _with_youtube_hint(self, message: str) -> str:
@@ -343,7 +362,7 @@ class YtDlpDownloader:
         cmd += self._proxy_args()
         cmd += self._header_args()
         cmd.append(self.task.url)
-        self.log_cb("Analiz: " + " ".join(cmd))
+        self.log_cb(t("ytdlp.analyze_log", command=" ".join(cmd)))
         try:
             result = subprocess.run(
                 cmd,
@@ -354,23 +373,25 @@ class YtDlpDownloader:
             )
         except subprocess.TimeoutExpired as exc:
             raise TransientDownloadError(
-                "Video bilgisi alınamadı (zaman aşımı).",
+                t("ytdlp.analyze_timeout"),
                 code="analyze_timeout",
             ) from exc
         except OSError as exc:
-            raise error_from_os(exc, "yt-dlp çalıştırılamadı") from exc
+            raise error_from_os(exc, t("ytdlp.exec_failed")) from exc
 
         self._check_stop()
         if result.returncode != 0:
             message = clean_error(result.stderr or result.stdout)
             raise error_from_message(
-                self._with_youtube_hint(message or "Video bilgisi alınamadı."),
+                self._with_youtube_hint(message or t("ytdlp.info_unavailable")),
                 prefix="",
             )
 
         stdout = (result.stdout or "").strip()
         if not stdout:
-            raise DownloadError("Video bilgisi boş döndü.", code="empty_analyze_output")
+            raise DownloadError(
+                t("ytdlp.info_empty"), code="empty_analyze_output"
+            )
         try:
             info = json.loads(stdout)
         except json.JSONDecodeError:
@@ -385,29 +406,41 @@ class YtDlpDownloader:
                     except json.JSONDecodeError:
                         continue
             if info is None:
-                raise DownloadError("Video bilgisi okunamadı (geçersiz JSON).")
+                raise DownloadError(t("ytdlp.info_invalid_json"))
 
         if not isinstance(info, dict):
-            raise DownloadError("Beklenmeyen video bilgisi.")
+            raise DownloadError(t("ytdlp.info_unexpected"))
         if info.get("entries"):
             entries = [entry for entry in info["entries"] if isinstance(entry, dict)]
             if not entries:
-                raise DownloadError("Oynatma listesinde video bulunamadı.")
+                raise DownloadError(t("ytdlp.playlist_empty"))
             info = entries[0]
             self._playlist_items = 1
         if info.get("_has_drm") or info.get("has_drm"):
             raise DrmProtectedError(
-                t("error.drm") if t("error.drm") != "error.drm" else
-                "Bu video DRM korumalı; indirilemez."
+                t("error.drm")
+                if t("error.drm") != "error.drm"
+                else t("ytdlp.drm_unavailable")
             )
         if info.get("is_live"):
-            self.log_cb("Canlı yayın algılandı; yayın bitene kadar indirilecek.")
+            self.log_cb(t("ytdlp.live_detected"))
 
+        extractor = str(info.get("extractor_key") or info.get("extractor") or "")
+        title = str(info.get("title") or self.task.title or "").strip()
+        if extractor.lower() == "generic" and _opaque_media_title(title):
+            fallback_title = str(getattr(self.task, "title", "") or "").strip()
+            if (
+                not fallback_title
+                or is_http_url(fallback_title)
+                or _opaque_media_title(fallback_title)
+            ):
+                fallback_title = "Video"
+            title = fallback_title
         metadata = {
-            "title": str(info.get("title") or self.task.title or "").strip(),
+            "title": title,
             "duration": int(info.get("duration") or 0),
             "thumbnail": str(info.get("thumbnail") or ""),
-            "extractor": str(info.get("extractor_key") or info.get("extractor") or ""),
+            "extractor": extractor,
             "webpage_url": str(info.get("webpage_url") or self.task.url),
             "id": str(info.get("id") or ""),
             "live": bool(info.get("is_live")),
@@ -419,8 +452,12 @@ class YtDlpDownloader:
             metadata["format_note"] = f"{height}p"
         self.metadata_cb(metadata)
         self.log_cb(
-            f"Analiz tamam: {metadata['title']} ({human_duration(metadata['duration'])}) "
-            f"[{metadata['extractor']}]"
+            t(
+                "ytdlp.analyze_done_log",
+                title=metadata["title"],
+                duration=human_duration(metadata["duration"]),
+                extractor=metadata["extractor"],
+            )
         )
         return metadata
 
@@ -438,15 +475,35 @@ class YtDlpDownloader:
         # Hem title hem id kısaltılmalı: bazı siteler (örn. vidmixi.com)
         # başlık/kimlik olarak uzun bir token verir; tam id + uzun title
         # 255 bayt sınırını aşar ve "File name too long"/ENOENT olur.
-        template = str(output_dir / "%(title).100B [%(id).40B].%(ext)s")
-        if self.audio_only:
-            # Aynı video kimliğiyle indirilen ses dosyası video dosyasının
-            # üzerine yazmasın diye ayrı bir ad kullan.
-            template = str(output_dir / "%(title).100B [%(id).40B].audio.%(ext)s")
-        elif self.video_only:
-            # Birleştirme için indirilen görüntü akışı da ayrı adlansın;
-            # böylece aynı kimliği taşıyan ses dosyasıyla karışmaz.
-            template = str(output_dir / "%(title).100B [%(id).40B].video.%(ext)s")
+        kind = str(getattr(self.task, "kind", "") or "").strip().lower()
+        raw_title = str(getattr(self.task, "title", "") or "").strip()
+        use_task_title = (
+            kind in {"hls", "dash", "direct"}
+            and bool(raw_title)
+            and not is_http_url(raw_title)
+            and not _opaque_media_title(raw_title)
+        )
+        if use_task_title:
+            # Generic HLS/DASH adreslerinde yt-dlp başlık yerine URL
+            # belirtecini kullanır; kullanıcının gördüğü anlamlı görev
+            # başlığını dosya adına yansıt.
+            safe_title = sanitize_filename(raw_title, max_len=100).replace("%", "%%")
+            if self.audio_only:
+                template = str(output_dir / f"{safe_title} [%(id).12B].audio.%(ext)s")
+            elif self.video_only:
+                template = str(output_dir / f"{safe_title} [%(id).12B].video.%(ext)s")
+            else:
+                template = str(output_dir / f"{safe_title} [%(id).12B].%(ext)s")
+        else:
+            template = str(output_dir / "%(title).100B [%(id).40B].%(ext)s")
+            if self.audio_only:
+                # Aynı video kimliğiyle indirilen ses dosyası video dosyasının
+                # üzerine yazmasın diye ayrı bir ad kullan.
+                template = str(output_dir / "%(title).100B [%(id).40B].audio.%(ext)s")
+            elif self.video_only:
+                # Birleştirme için indirilen görüntü akışı da ayrı adlansın;
+                # böylece aynı kimliği taşıyan ses dosyasıyla karışmaz.
+                template = str(output_dir / "%(title).100B [%(id).40B].video.%(ext)s")
         try:
             fragments = max(1, min(8, int(self.config.get("connections", 4) or 4)))
         except (TypeError, ValueError):
@@ -510,6 +567,7 @@ class YtDlpDownloader:
         if limit > 0:
             cmd += ["--limit-rate", f"{limit}K"]
         cmd += youtube_extra_args(self.task.url)
+        cmd += ytdlp_ffmpeg_args()
         cmd += ssl_verify_args(self.config)
         cmd += self._cookies_args()
         cmd += self._proxy_args()
@@ -622,7 +680,7 @@ class YtDlpDownloader:
     def download(self) -> str:
         self.status_cb("downloading", t("task.status.downloading"))
         cmd = self._build_download_command()
-        self.log_cb("İndirme: " + " ".join(cmd))
+        self.log_cb(t("ytdlp.download_log", command=" ".join(cmd)))
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -634,7 +692,7 @@ class YtDlpDownloader:
                 env={**os.environ, "PYTHONIOENCODING": "utf-8"},
             )
         except OSError as exc:
-            raise error_from_os(exc, "yt-dlp başlatılamadı") from exc
+            raise error_from_os(exc, t("ytdlp.start_failed")) from exc
 
         with self._proc_lock:
             self._proc = proc
@@ -657,13 +715,14 @@ class YtDlpDownloader:
             message = clean_error("\n".join(self._tail[-25:]))
             raise error_from_message(
                 self._with_youtube_hint(
-                    message or f"yt-dlp hata koduyla çıktı ({returncode})."
+                    message
+                    or t("ytdlp.exit_code", returncode=returncode)
                 )
             )
         final_path = self._read_final_path()
         if not final_path:
             raise DownloadError(
-                "İndirme tamamlandı ancak dosya yolu bulunamadı.",
+                t("ytdlp.final_path_missing"),
                 code="final_path_missing",
             )
         self.status_cb("completed", t("task.status.completed"))

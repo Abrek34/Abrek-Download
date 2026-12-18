@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import threading
+import time
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import unquote, urlparse
 
 from .config import API_HOST, API_PORT
+from .i18n import current_language, t
 from .manager import DownloadManager
+from .utils import is_junk_capture_url
 
 log = logging.getLogger("videoavci.api")
 
@@ -76,6 +80,41 @@ def origin_allowed(origin: str | None, host: str | None = None) -> bool:
     return False
 
 
+class ApiRateLimiter:
+    """İstemci başına token kovası tabanlı istek hızı sınırlayıcı.
+
+    Yerel köprüye kasıtlı ya da kazara gelen istek fırtınalarının CPU ve
+    arayüzü kilitlemesini engeller. Eklentinin toplu yakalama gönderimleri
+    için cömert bir kapasiteyle başlar.
+    """
+
+    def __init__(self, capacity: float = 300.0, refill_per_second: float = 100.0):
+        self.capacity = max(1.0, float(capacity))
+        self.refill = max(0.1, float(refill_per_second))
+        self._lock = threading.Lock()
+        self._buckets: dict[str, tuple[float, float]] = {}
+
+    def allow(self, key: str, cost: float = 1.0, now_value: float | None = None) -> bool:
+        current = time.monotonic() if now_value is None else float(now_value)
+        bucket_key = str(key or "local")
+        with self._lock:
+            tokens, last = self._buckets.get(bucket_key, (self.capacity, current))
+            tokens = min(self.capacity, tokens + max(0.0, current - last) * self.refill)
+            if tokens < cost:
+                self._buckets[bucket_key] = (tokens, current)
+                return False
+            self._buckets[bucket_key] = (tokens - cost, current)
+            # Sözlüğün sınırsız büyümesini engelle (çok sayıda farklı istemci).
+            if len(self._buckets) > 256:
+                cutoff = current - 120.0
+                self._buckets = {
+                    item_key: value
+                    for item_key, value in self._buckets.items()
+                    if value[1] >= cutoff or item_key == bucket_key
+                }
+            return True
+
+
 class ApiHttpServer(ThreadingHTTPServer):
     # Soket seçenekleri sunucu kurulmadan önce sınıf düzeyinde tanımlanmalı;
     # aksi halde yeniden başlatmalarda "address already in use" görülebilir.
@@ -85,6 +124,7 @@ class ApiHttpServer(ThreadingHTTPServer):
 
 class ApiHandler(BaseHTTPRequestHandler):
     manager: DownloadManager
+    rate_limiter: ApiRateLimiter | None = None
     server_version = "VideoAvciAPI/1.0"
     protocol_version = "HTTP/1.1"
 
@@ -111,7 +151,29 @@ class ApiHandler(BaseHTTPRequestHandler):
         if not token:
             return True
         provided = self.headers.get("X-Abrek-Token", "").strip()
-        return bool(provided) and provided == token
+        if not provided:
+            return False
+        # Zamanlama saldırılarını engellemek için sabit zamanlı karşılaştırma.
+        try:
+            return hmac.compare_digest(provided.encode("utf-8"), token.encode("utf-8"))
+        except (TypeError, UnicodeError):
+            return False
+
+    def _check_rate_limit(self) -> bool:
+        limiter = getattr(self, "rate_limiter", None)
+        if limiter is None:
+            return True
+        try:
+            client = str(self.client_address[0])
+        except Exception:
+            client = "local"
+        if limiter.allow(client):
+            return True
+        self._send_json(
+            429,
+            {"ok": False, "error": t("server.error.rate_limit")},
+        )
+        return False
 
     def _cors_headers(self) -> dict[str, str]:
         origin = self._origin()
@@ -178,39 +240,42 @@ class ApiHandler(BaseHTTPRequestHandler):
         host = self.headers.get("Host")
         if self._origin_allowed(origin, host):
             return True
-        self._send_json(403, {"ok": False, "error": "Bu kaynaktan erişim izinli değil."})
+        self._send_json(403, {"ok": False, "error": t("server.error.origin")})
         return False
 
     def _check_host(self) -> bool:
         if host_allowed(self.headers.get("Host")):
             return True
-        self._send_json(403, {"ok": False, "error": "Geçersiz Host başlığı."})
+        self._send_json(403, {"ok": False, "error": t("server.error.host")})
         return False
 
     def _read_json(self) -> dict[str, Any] | None:
         try:
             length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
+        except (TypeError, ValueError, OverflowError):
             length = 0
-        if length <= 0:
+        if length < 0:
+            self._send_json(400, {"ok": False, "error": t("server.error.body")})
+            return None
+        if length == 0:
             return {}
         if length > MAX_BODY:
-            self._send_json(413, {"ok": False, "error": "İstek çok büyük."})
+            self._send_json(413, {"ok": False, "error": t("server.error.too_large")})
             return None
         raw = self.rfile.read(length)
         try:
             data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            self._send_json(400, {"ok": False, "error": "Geçersiz JSON."})
+            self._send_json(400, {"ok": False, "error": t("server.error.json")})
             return None
         if not isinstance(data, dict):
-            self._send_json(400, {"ok": False, "error": "JSON nesnesi bekleniyor."})
+            self._send_json(400, {"ok": False, "error": t("server.error.json_object")})
             return None
         return data
 
     # -------------------------------------------------------------------- routes
     def do_OPTIONS(self) -> None:
-        if not self._check_host() or not self._check_origin():
+        if not self._check_host() or not self._check_origin() or not self._check_rate_limit():
             return
         self.send_response(204)
         for key, value in self._cors_headers().items():
@@ -219,11 +284,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
-        if not self._check_host() or not self._check_origin():
+        if not self._check_host() or not self._check_origin() or not self._check_rate_limit():
             return
         path = urlparse(self.path).path.rstrip("/") or "/"
         if path == "/api/health" or path == "/api/ping":
-            self._send_json(200, self.manager.health())
+            payload = self.manager.health()
+            if isinstance(payload, dict):
+                payload = {**payload, "token_ok": self._token_allowed()}
+            self._send_json(200, payload)
             return
         if path == "/api/captures":
             snapshot = self.manager.snapshot()
@@ -241,20 +309,20 @@ class ApiHandler(BaseHTTPRequestHandler):
             if len(parts) == 3:
                 task = self.manager.get_task(unquote(parts[2]))
                 if task is None:
-                    self._send_json(404, {"ok": False, "error": "Görev bulunamadı."})
+                    self._send_json(404, {"ok": False, "error": t("server.error.task_not_found")})
                     return
                 self._send_json(200, {"ok": True, "task": task.snapshot()})
                 return
         if path == "/":
             self._send_html(200, self._dashboard_html())
             return
-        self._send_json(404, {"ok": False, "error": "Bulunamadı."})
+        self._send_json(404, {"ok": False, "error": t("server.error.not_found")})
 
     def do_POST(self) -> None:
-        if not self._check_host() or not self._check_origin():
+        if not self._check_host() or not self._check_origin() or not self._check_rate_limit():
             return
         if not self._token_allowed():
-            self._send_json(403, {"ok": False, "error": "Geçersiz veya eksik erişim tokeni."})
+            self._send_json(403, {"ok": False, "error": t("server.error.token")})
             return
         path = urlparse(self.path).path.rstrip("/")
         payload = self._read_json()
@@ -262,6 +330,13 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/captures":
+            if is_junk_capture_url(str(payload.get("url") or "")):
+                # Reklam/analitik istekleri (Cloudflare rum, Google log vb.)
+                # video değildir; eski eklentilerden gelse bile listeye ekleme.
+                self._send_json(
+                    200, {"ok": True, "ignored": True, "duplicate": True}
+                )
+                return
             if self.manager.config.get("capture_paused"):
                 self._send_json(200, {"ok": True, "paused": True, "duplicate": True})
                 return
@@ -286,14 +361,23 @@ class ApiHandler(BaseHTTPRequestHandler):
 
         if path == "/api/download":
             url = str(payload.get("url") or "").strip()
+            kind = str(payload.get("kind") or "auto")
+            if kind != "page" and is_junk_capture_url(url):
+                # Eski eklentilerden gelen altyazı/embed gibi video olmayan
+                # bağlantılar kuyruğa hatalı görev eklemesin.
+                self._send_json(
+                    200, {"ok": True, "ignored": True, "duplicate": True}
+                )
+                return
             try:
                 task, duplicate = self.manager.add_url(
                     url,
                     quality=payload.get("quality"),
-                    kind=str(payload.get("kind") or "auto"),
+                    kind=kind,
                     title=str(payload.get("title") or ""),
                     page_url=str(payload.get("page_url") or payload.get("pageUrl") or ""),
                     referer=str(payload.get("referer") or ""),
+                    priority=str(payload.get("priority") or "normal"),
                 )
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
@@ -329,30 +413,46 @@ class ApiHandler(BaseHTTPRequestHandler):
             if len(parts) == 4:
                 _, _, raw_task_id, action = parts
                 task_id = unquote(raw_task_id)
+                if action == "priority":
+                    task = self.manager.get_task(task_id)
+                    if task is None:
+                        self._send_json(404, {"ok": False, "error": t("server.error.task_not_found")})
+                        return
+                    setter = getattr(self.manager, "set_priority", None)
+                    priority = str(payload.get("priority") or "")
+                    if not callable(setter) or not setter(task_id, priority):
+                        self._send_json(400, {"ok": False, "error": t("server.error.priority")})
+                        return
+                    task = self.manager.get_task(task_id)
+                    self._send_json(200, {"ok": True, "task": task.snapshot() if task else None})
+                    return
                 actions = {
-                    "pause": self.manager.pause_task,
-                    "resume": self.manager.resume_task,
-                    "cancel": self.manager.cancel_task,
-                    "retry": self.manager.retry_task,
+                    "pause": "pause_task",
+                    "resume": "resume_task",
+                    "cancel": "cancel_task",
+                    "retry": "retry_task",
                 }
-                handler = actions.get(action)
+                method_name = actions.get(action)
+                handler = (
+                    getattr(self.manager, method_name, None) if method_name else None
+                )
                 if handler is not None:
                     task = self.manager.get_task(task_id)
                     if task is None:
-                        self._send_json(404, {"ok": False, "error": "Görev bulunamadı."})
+                        self._send_json(404, {"ok": False, "error": t("server.error.task_not_found")})
                         return
                     handler(task_id)
                     task = self.manager.get_task(task_id)
                     self._send_json(200, {"ok": True, "task": task.snapshot() if task else None})
                     return
 
-        self._send_json(404, {"ok": False, "error": "Bulunamadı."})
+        self._send_json(404, {"ok": False, "error": t("server.error.not_found")})
 
     def do_DELETE(self) -> None:
-        if not self._check_host() or not self._check_origin():
+        if not self._check_host() or not self._check_origin() or not self._check_rate_limit():
             return
         if not self._token_allowed():
-            self._send_json(403, {"ok": False, "error": "Geçersiz veya eksik erişim tokeni."})
+            self._send_json(403, {"ok": False, "error": t("server.error.token")})
             return
         path = urlparse(self.path).path.rstrip("/")
         if path == "/api/captures":
@@ -369,7 +469,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             removed = self.manager.remove_task(task_id)
             self._send_json(200, {"ok": removed})
             return
-        self._send_json(404, {"ok": False, "error": "Bulunamadı."})
+        self._send_json(404, {"ok": False, "error": t("server.error.not_found")})
 
     # ------------------------------------------------------------------ dashboard
     def _dashboard_html(self) -> str:
@@ -379,10 +479,21 @@ class ApiHandler(BaseHTTPRequestHandler):
         active = escape(str(health.get("active") or 0))
         captures = escape(str(health.get("captures") or 0))
         download_dir = escape(str(health.get("download_dir") or ""))
+        lang = escape(current_language())
+        title = escape(t("server.title"))
+        heading = escape(t("server.heading"))
+        running = escape(t("server.dashboard.running"))
+        desc = escape(t("server.dashboard.desc")).replace("\n", "<br>")
+        version_label = escape(t("server.dashboard.version"))
+        active_label = escape(t("server.dashboard.active"))
+        captures_label = escape(t("server.dashboard.captures"))
+        folder_label = escape(t("server.dashboard.download_dir"))
+        api_label = escape(t("server.dashboard.api"))
+        api_url = f"http://{escape(API_HOST)}:{escape(str(API_PORT))}/api/health"
         return f"""<!doctype html>
-<html lang="tr"><head><meta charset="utf-8">
+<html lang="{lang}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Abrek Download Yerel Köprü</title>
+<title>{title}</title>
 <style>
 body{{margin:0;background:#0f1117;color:#e8ecf5;font:15px system-ui,sans-serif;display:grid;place-items:center;min-height:100vh}}
 .card{{background:#171b24;border:1px solid #2a3040;border-radius:18px;padding:34px 38px;max-width:560px;box-shadow:0 20px 60px #0007}}
@@ -390,16 +501,15 @@ h1{{margin:0 0 6px;font-size:26px}} .ok{{color:#52d68a}} .muted{{color:#8b93a7;l
 code{{background:#0f1117;border:1px solid #2a3040;border-radius:7px;padding:3px 7px;color:#8fb4ff}}
 .row{{display:flex;justify-content:space-between;border-top:1px solid #242a37;padding:9px 0}}
 </style></head><body><div class="card">
-<h1>▶ Abrek Download</h1>
-<p class="ok">● Yerel köprü çalışıyor</p>
-<p class="muted">Tarayıcı eklentisi bu adrese bağlanarak videoları uygulamaya gönderir.
-Bu sayfayı kapatabilirsiniz.</p>
-<div class="row"><span>Sürüm</span><b>{version}</b></div>
+<h1>{heading}</h1>
+<p class="ok">{running}</p>
+<p class="muted">{desc}</p>
+<div class="row"><span>{version_label}</span><b>{version}</b></div>
 <div class="row"><span>yt-dlp</span><b>{ytdlp}</b></div>
-<div class="row"><span>Aktif indirme</span><b>{active}</b></div>
-<div class="row"><span>Yakalanan video</span><b>{captures}</b></div>
-<div class="row"><span>İndirme klasörü</span><b style="max-width:320px;overflow:hidden;text-overflow:ellipsis">{download_dir}</b></div>
-<p class="muted">API: <code>http://{escape(API_HOST)}:{escape(str(API_PORT))}/api/health</code></p>
+<div class="row"><span>{active_label}</span><b>{active}</b></div>
+<div class="row"><span>{captures_label}</span><b>{captures}</b></div>
+<div class="row"><span>{folder_label}</span><b style="max-width:320px;overflow:hidden;text-overflow:ellipsis">{download_dir}</b></div>
+<p class="muted">{api_label}: <code>{escape(api_url)}</code></p>
 </div></body></html>"""
 
 
@@ -408,7 +518,12 @@ class ApiServer:
         self.manager = manager
         self.host = host
         self.port = port
-        handler = type("BoundApiHandler", (ApiHandler,), {"manager": manager})
+        self.rate_limiter = ApiRateLimiter()
+        handler = type(
+            "BoundApiHandler",
+            (ApiHandler,),
+            {"manager": manager, "rate_limiter": self.rate_limiter},
+        )
         self.httpd = ApiHttpServer((host, port), handler)
         self.thread = threading.Thread(
             target=self.httpd.serve_forever,

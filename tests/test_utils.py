@@ -12,9 +12,12 @@ from pathlib import Path
 
 os.environ["ABREK_LANG"] = "tr"
 
+from unittest import mock
+
 from core.utils import (
     atomic_write_json,
     clean_error,
+    diagnose_error,
     filename_from_url,
     first_url_argument,
     free_space,
@@ -23,6 +26,7 @@ from core.utils import (
     human_size,
     human_speed,
     is_http_url,
+    is_junk_capture_url,
     is_manifest_url,
     is_transient_error,
     is_youtube_url,
@@ -34,6 +38,9 @@ from core.utils import (
     parse_percent,
     parse_retry_after,
     parse_speed,
+    redact_text,
+    redact_url,
+    media_category,
     sanitize_filename,
     unique_path,
     url_extension,
@@ -69,6 +76,36 @@ class UrlTests(unittest.TestCase):
         self.assertEqual(url_extension("https://x.test/A.MP4?token=1"), ".mp4")
         self.assertTrue(is_manifest_url("https://x.test/live.m3u8?x=1"))
         self.assertFalse(is_manifest_url("https://x.test/video.mp4"))
+
+    def test_junk_capture_urls(self):
+        for url in (
+            "https://hdcehennemi.com/cdn-cgi/rum?",
+            "https://hotstream.club/cdn-cgi/rum?",
+            "https://play.google.com/log?format=json&hasfast=true&authuser=0",
+            "https://www.google-analytics.com/g/collect?v=2",
+            "https://www.googletagmanager.com/gtm.js?id=GTM-1",
+            "https://www.youtube.com/api/stats/watchtime?docid=abc",
+            "https://www.youtube.com/ptracking?video_id=abc",
+            "https://www.facebook.com/tr?id=1",
+            "https://srv12.cdnimages2535.shop/hls/film.mp4/txt/sublist_aud1.txt?s=abc",
+            "https://cdn.example.com/subtitles/sublist_2.txt",
+            "https://cdn.example.com/film/tr.vtt",
+            "https://hdfilmcehennemi.mobi/video/embed/TIJIhICXkXL/kn/",
+        ):
+            with self.subTest(url=url):
+                self.assertTrue(is_junk_capture_url(url))
+        for url in (
+            "",
+            "https://hotstream.club/m3u/c1IwS1Zqc2Fpa08",
+            "https://cdn.example.com/video/stream.mp4",
+            "https://srv12.cdnimages2535.shop/hls/film.mp4/txt/master.txt?s=abc",
+            "https://hdfilmcehennemi.mobi/video/embed/clip.mp4",
+            "https://example.com/drum.mp4",
+            "https://example.com/playlist/master.m3u8",
+            "https://example.com/rumble/video.mp4",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(is_junk_capture_url(url))
 
     def test_is_youtube_url(self):
         self.assertTrue(is_youtube_url("https://www.youtube.com/watch?v=abc"))
@@ -167,6 +204,33 @@ class ParseTests(unittest.TestCase):
         text = "WARNING: bir şey\nERROR: asıl hata\nson satır"
         self.assertEqual(clean_error(text), "asıl hata")
 
+    def test_clean_error_shortens_long_urls_and_tokens(self):
+        token = "A" * 180 + "Z"
+        message = f"[generic] {token}: Unable to download webpage: HTTP Error 404"
+        cleaned = clean_error(message)
+        self.assertNotIn(token, cleaned)
+        self.assertIn("AAAAAAAAAA…", cleaned)
+        self.assertIn("HTTP Error 404", cleaned)
+        url = "https://hotstream.club/m3u/" + token
+        cleaned_url = clean_error(f"Error opening input file {url}")
+        self.assertNotIn(token, cleaned_url)
+        self.assertIn("https://hotstream.club/m3u/", cleaned_url)
+        self.assertIn("…", cleaned_url)
+
+    def test_diagnose_error_does_not_blame_ffmpeg_when_installed(self):
+        with mock.patch("core.binaries.find_ffmpeg", return_value="/usr/bin/ffmpeg"):
+            hint = diagnose_error(
+                "Unable to download webpage: HTTP Error 404",
+                "FFmpeg yedeği başarısız: geçersiz veri",
+            )
+        self.assertIn("Video artık bulunamıyor", hint)
+        with mock.patch("core.binaries.find_ffmpeg", return_value="/usr/bin/ffmpeg"):
+            hint = diagnose_error("FFmpeg başarısız: Invalid data", "")
+        self.assertNotIn("ffmpeg gerekli", hint.lower())
+        with mock.patch("core.binaries.find_ffmpeg", return_value=""):
+            hint = diagnose_error("ffmpeg bulunamadı", "")
+        self.assertIn("ffmpeg", hint.lower())
+
     def test_parse_retry_after(self):
         self.assertEqual(parse_retry_after("120"), 120)
         self.assertEqual(parse_retry_after("12.5"), 12)
@@ -223,6 +287,64 @@ class FileTests(unittest.TestCase):
             second = unique_path(directory, "video.mp4")
             self.assertNotEqual(first, second)
             self.assertEqual(second.name, "video (1).mp4")
+
+
+class RedactionTests(unittest.TestCase):
+    def test_redact_url_masks_userinfo_and_sensitive_query_params(self):
+        raw = (
+            "https://kullanici:sifre@cdn.test/video/master.m3u8"
+            "?token=GIZLI&sig=IMZA&expires=999&id=42&hdnts=CFGIZLI#frag"
+        )
+        redacted = redact_url(raw)
+        self.assertNotIn("kullanici", redacted)
+        self.assertNotIn("sifre", redacted)
+        self.assertNotIn("GIZLI", redacted)
+        self.assertNotIn("IMZA", redacted)
+        self.assertNotIn("999", redacted)
+        self.assertNotIn("CFGIZLI", redacted)
+        self.assertNotIn("#frag", redacted)
+        self.assertIn("***@cdn.test", redacted)
+        self.assertIn("id=42", redacted)
+        self.assertIn("token=***", redacted)
+
+    def test_redact_url_masks_common_suffixes_and_preserves_normal_urls(self):
+        raw = "https://cdn.test/v.mp4?access_token=ABC&api_key=XYZ&part=1"
+        redacted = redact_url(raw)
+        self.assertNotIn("ABC", redacted)
+        self.assertNotIn("XYZ", redacted)
+        self.assertIn("part=1", redacted)
+        plain = "https://cdn.test/video.mp4?quality=1080"
+        self.assertEqual(redact_url(plain), plain)
+        self.assertEqual(redact_url("bozuk url"), "bozuk url")
+
+    def test_redact_url_respects_max_length(self):
+        result = redact_url("https://cdn.test/" + "a" * 200, max_length=40)
+        self.assertLessEqual(len(result), 40)
+        self.assertTrue(result.endswith("…"))
+
+    def test_redact_text_masks_embedded_urls_and_header_lines(self):
+        text = (
+            "Probe: https://user:pass@cdn.test/v.mp4?token=GIZLI\n"
+            "Authorization: Bearer GIZLI\n"
+            "Cookie: oturum=GIZLI\n"
+            "X-Abrek-Token: GIZLI\n"
+            "normal satır"
+        )
+        redacted = redact_text(text)
+        self.assertNotIn("GIZLI", redacted)
+        self.assertNotIn("pass", redacted)
+        self.assertIn("Authorization: ***", redacted)
+        self.assertIn("normal satır", redacted)
+
+
+class MediaCategoryTests(unittest.TestCase):
+    def test_maps_extensions_to_categories(self):
+        self.assertEqual(media_category("film.mp4"), "Video")
+        self.assertEqual(media_category("https://cdn.test/a.mkv?x=1"), "Video")
+        self.assertEqual(media_category("ses.mp3"), "Audio")
+        self.assertEqual(media_category("resim.webp"), "Images")
+        self.assertEqual(media_category("kitap.pdf"), "Documents")
+        self.assertEqual(media_category("arsiv.xyz"), "Other")
 
 
 if __name__ == "__main__":

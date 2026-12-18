@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit
@@ -26,39 +26,69 @@ from .config import (
     CAPTURES_FILE,
     PARTS_DIR,
     QUEUE_FILE,
+    STATS_FILE,
     VERSION,
     Config,
 )
+from .binaries import find_ffmpeg, probe_file_details, probe_file_streams
 from .direct import (
     DirectDownloader,
     DownloadCanceled as DirectCanceled,
     DownloadPaused as DirectPaused,
     NotDirectError,
+    SharedRateLimiter,
 )
-from .errors import DownloadError, PermanentDownloadError
+from .errors import (
+    DiskSpaceError,
+    DownloadError,
+    DrmProtectedError,
+    PermanentDownloadError,
+    PermissionDeniedError,
+)
+from .fallback import (
+    FallbackCanceled,
+    FallbackError,
+    FallbackPaused,
+    FfmpegDownloader,
+)
 from .i18n import t
 from .models import (
     ACTIVE_STATUSES,
     Capture,
     DownloadTask,
     FINISHED_STATUSES,
+    PRIORITY_RANK,
+    PRIORITY_VALUES,
     make_capture,
 )
+from .stats import StatsStore
+from .netguard import BlockedUrlError, safe_get, url_allowed, validate_url
 from .probe import MediaProbe, hls_first_segment, probe_bytes
+from .sniff import (
+    build_download_candidates,
+    fetch_dash_candidates,
+    fetch_hls_candidates,
+    sniff_page,
+)
 from .utils import (
     AUDIO_EXTENSIONS,
     MEDIA_EXTENSIONS,
     USER_AGENT,
     atomic_write_json,
+    clean_error,
     cookies_file_path,
     file_size,
     is_http_url,
+    is_junk_capture_url,
     is_manifest_url,
     is_transient_error,
     is_youtube_url,
     load_json,
+    media_category,
     normalize_url,
     now,
+    redact_text,
+    redact_url,
     requests_proxies,
     unique_path,
     url_extension,
@@ -87,6 +117,12 @@ PROBE_MAX_BYTES = 4 * 1024 * 1024
 # tarayıcı köprüsünü ve diski gereksiz yere zorlar).
 PROBE_WORKERS = 4
 PROBE_MAX_AGE = 24 * 60 * 60
+
+# yt-dlp/doğrudan indirme başarısız olduğunda ffmpeg yedeğiyle denenecek en
+# fazla aday sayısı. Sayfa taraması onlarca reklam/önizleme bağlantısı
+# döndürebilir; sınır, kullanıcıyı dakikalarca bekletmeden en iyi adayları
+# denemeyi garanti eder.
+MAX_FALLBACK_CANDIDATES = 8
 
 # Geçici ağ hatalarında görev otomatik olarak yeniden kuyruğa alınır.
 AUTO_RETRY_BASE_DELAY = 15
@@ -203,7 +239,13 @@ class DownloadManager:
         self._probe_pending: set[str] = set()
         self._snapshot_cache: dict[str, Any] | None = None
         self._snapshot_cache_time: float = 0.0
-        self._dirty: bool = False
+        # Eşzamanlı doğrudan indirmeler arasında toplam hız limitini paylaştır.
+        try:
+            _limit = int(config.get("speed_limit_kbps", 0) or 0)
+        except (TypeError, ValueError):
+            _limit = 0
+        self.bandwidth_limiter = SharedRateLimiter(_limit)
+        self.stats_store = StatsStore(STATS_FILE)
         self._load()
         for index in range(PROBE_WORKERS):
             threading.Thread(
@@ -235,6 +277,10 @@ class DownloadManager:
                     continue
                 if not is_http_url(task.url):
                     continue
+                if task.kind != "page" and is_junk_capture_url(task.url):
+                    # Eski eklentinin yakaladığı altyazı/embed sayfası gibi
+                    # video olmayan görevleri kuyrukta tutma.
+                    continue
                 if task.status in ACTIVE_STATUSES or task.status == "starting":
                     task.status = "paused"
                     task.auto_resume = True
@@ -264,6 +310,10 @@ class DownloadManager:
                 except Exception:
                     continue
                 if not is_http_url(capture.url) or capture.url in seen:
+                    continue
+                if is_junk_capture_url(capture.url):
+                    # Eski eklentilerden kaydedilmiş altyazı/embed gibi video
+                    # olmayan yakalamaları listede tutma.
                     continue
                 try:
                     capture.probed_at = max(0.0, float(capture.probed_at or 0.0))
@@ -309,8 +359,6 @@ class DownloadManager:
             throttle = False
         if throttle and time.monotonic() - self._last_save < 3.0:
             return
-        if not self._dirty and not self._shutting_down:
-            return
         try:
             self._prune_history_locked()
             tasks = []
@@ -323,8 +371,10 @@ class DownloadManager:
             atomic_write_json(QUEUE_FILE, tasks)
             captures = [capture.to_dict() for capture in self.captures]
             atomic_write_json(CAPTURES_FILE, captures)
+            store = getattr(self, "stats_store", None)
+            if store is not None:
+                store.save()
             self._last_save = time.monotonic()
-            self._dirty = False
         except Exception as exc:
             log.exception("Durum kaydedilemedi: %s", exc)
 
@@ -382,7 +432,7 @@ class DownloadManager:
     def stats(self) -> dict[str, Any]:
         with self.lock:
             current = time.time()
-            return {
+            result = {
                 "active": sum(1 for task in self.tasks.values() if task.status in ACTIVE_STATUSES),
                 "queued": sum(1 for task in self.tasks.values() if task.status == "queued"),
                 "retrying": sum(
@@ -395,6 +445,21 @@ class DownloadManager:
                 "captures": len(self.captures),
                 "speed": sum(task.speed for task in self.tasks.values() if task.status in ACTIVE_STATUSES),
             }
+        store = getattr(self, "stats_store", None)
+        if store is not None:
+            try:
+                summary = store.summary()
+                for key, value in summary.items():
+                    if key != "daily":
+                        result[key] = value
+                result["daily"] = summary.get("daily", [])
+            except Exception:
+                log.exception("İstatistik özeti alınamadı")
+        return result
+
+    def detailed_stats(self) -> dict[str, Any]:
+        """İstatistik ekranı için günlük seri ve toplamları döner."""
+        return self.stats()
 
     def health(self) -> dict[str, Any]:
         stats = self.stats()
@@ -406,6 +471,7 @@ class DownloadManager:
             "api": f"http://{API_HOST}:{API_PORT}",
             "download_dir": str(self.config.download_dir),
             "capture_paused": bool(self.config.get("capture_paused", False)),
+            "token_required": bool(str(self.config.get("api_token", "") or "").strip()),
             **stats,
         }
 
@@ -442,8 +508,12 @@ class DownloadManager:
         title: str = "",
         page_url: str = "",
         referer: str = "",
+        priority: str = "normal",
     ) -> DownloadTask:
         quality = quality or str(self.config.get("default_quality", "best") or "best")
+        priority = str(priority or "normal").strip().lower()
+        if priority not in PRIORITY_VALUES:
+            priority = "normal"
         task = DownloadTask(
             url=url,
             title=title.strip(),
@@ -453,6 +523,7 @@ class DownloadManager:
             status="queued",
             referer=referer.strip(),
             auto_resume=True,
+            priority=priority,
         )
         self.tasks[task.id] = task
         # Yeni görev geldiğinde bitiş eylemi yeniden tetiklenebilir olmalı.
@@ -467,21 +538,36 @@ class DownloadManager:
         title: str = "",
         page_url: str = "",
         referer: str = "",
+        priority: str = "normal",
     ) -> tuple[DownloadTask, bool]:
         url = normalize_url(url)
         if not is_http_url(url):
             raise ValueError("Geçerli bir http/https bağlantısı girin.")
+        validate_url(url, allow_private=self._allow_local_network(), resolve=True)
         with self.lock:
-            self._dirty = True
             self._snapshot_cache = None
             for existing in self.tasks.values():
                 if existing.url == url and existing.status not in {"completed", "canceled"}:
                     return existing, True
-            task = self._add_task_locked(url, quality, kind, title, page_url, referer)
+            task = self._add_task_locked(
+                url, quality, kind, title, page_url, referer, priority
+            )
             self._save_locked()
             self._wake.set()
-            log.info("Görev eklendi: %s %s", task.id, url)
+            log.info("Görev eklendi: %s %s", task.id, redact_url(url))
             return task, False
+
+    def _allow_local_network(self) -> bool:
+        try:
+            return bool(self.config.get("allow_local_network", False))
+        except Exception:
+            return False
+
+    def _allow_silent_video(self) -> bool:
+        try:
+            return bool(self.config.get("allow_silent_video", False))
+        except Exception:
+            return False
 
     def add_urls(self, urls: list[str], quality: str | None = None) -> tuple[int, int, int]:
         """Birden çok bağlantıyı tek kilitle kuyruğa ekler.
@@ -499,6 +585,15 @@ class DownloadManager:
             for raw in urls:
                 url = normalize_url(str(raw or ""))
                 if not is_http_url(url):
+                    invalid += 1
+                    continue
+                try:
+                    validate_url(
+                        url,
+                        allow_private=self._allow_local_network(),
+                        resolve=True,
+                    )
+                except BlockedUrlError:
                     invalid += 1
                     continue
                 if url in existing_urls:
@@ -519,6 +614,11 @@ class DownloadManager:
         capture.url = normalize_url(capture.url)
         if not is_http_url(capture.url):
             raise ValueError("Geçerli bir medya bağlantısı yok.")
+        validate_url(
+            capture.url,
+            allow_private=self._allow_local_network(),
+            resolve=True,
+        )
         if capture.page_url and not is_http_url(capture.page_url):
             capture.page_url = ""
         page_url_norm = (capture.page_url or "").lower()
@@ -530,7 +630,6 @@ class DownloadManager:
             and ("/reels/" in page_url_norm or "/reel/" in page_url_norm or "/p/" in page_url_norm)
         )
         with self.lock:
-            self._dirty = True
             self._snapshot_cache = None
             if is_instagram_single:
                 for existing in self.captures:
@@ -562,7 +661,7 @@ class DownloadManager:
             self.captures.insert(0, capture)
             self.captures = self.captures[:200]
             self._save_locked()
-            log.info("Yakalama eklendi: %s", capture.url[:160])
+            log.info("Yakalama eklendi: %s", redact_url(capture.url, 160))
             self._schedule_probe(capture.id)
             return capture, False
 
@@ -585,42 +684,46 @@ class DownloadManager:
         request_headers = dict(headers)
         if byte_range:
             request_headers["Range"] = byte_range
-        with session.get(
-            url,
-            headers=request_headers,
-            timeout=(10, 20),
-            allow_redirects=True,
-            stream=True,
-        ) as response:
-            if response.status_code not in (200, 206):
-                return None
-            response_headers = getattr(response, "headers", {}) or {}
-            content_type = str(response_headers.get("Content-Type") or "")
-            content_length = str(response_headers.get("Content-Length") or "")
-            content_range = str(response_headers.get("Content-Range") or "")
-            total = 0
-            match = re.search(r"/\s*(\d+)\s*$", content_range)
-            if match:
-                total = int(match.group(1))
-            elif content_length:
-                try:
-                    total = int(content_length)
-                except ValueError:
-                    total = 0
-            data = bytearray()
-            for chunk in response.iter_content(chunk_size=64 * 1024):
-                if not chunk:
-                    continue
-                data.extend(chunk)
-                if len(data) > PROBE_MAX_BYTES:
-                    # Beklenenden büyük parçayı belleğe almayalım.
+        try:
+            with safe_get(
+                session,
+                url,
+                allow_private=self._allow_local_network(),
+                headers=request_headers,
+                timeout=(10, 20),
+                stream=True,
+            ) as response:
+                if response.status_code not in (200, 206):
                     return None
-            return (
-                bytes(data),
-                str(getattr(response, "url", "") or url),
-                content_type,
-                total,
-            )
+                response_headers = getattr(response, "headers", {}) or {}
+                content_type = str(response_headers.get("Content-Type") or "")
+                content_length = str(response_headers.get("Content-Length") or "")
+                content_range = str(response_headers.get("Content-Range") or "")
+                total = 0
+                match = re.search(r"/\s*(\d+)\s*$", content_range)
+                if match:
+                    total = int(match.group(1))
+                elif content_length:
+                    try:
+                        total = int(content_length)
+                    except ValueError:
+                        total = 0
+                data = bytearray()
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    if not chunk:
+                        continue
+                    data.extend(chunk)
+                    if len(data) > PROBE_MAX_BYTES:
+                        # Beklenenden büyük parçayı belleğe almayalım.
+                        return None
+                return (
+                    bytes(data),
+                    str(getattr(response, "url", "") or url),
+                    content_type,
+                    total,
+                )
+        except BlockedUrlError:
+            return None
 
     def _proxies(self) -> dict[str, str]:
         """Yapılandırılmış proxy'yi ``requests`` biçiminde döner."""
@@ -742,112 +845,40 @@ class DownloadManager:
 
     @staticmethod
     def _probe_with_ffprobe(data: bytes) -> MediaProbe | None:
-        """Son çare olarak ffprobe ile akış bilgisi çıkarır."""
-        if not data or not shutil.which("ffprobe"):
+        """Son çare olarak ffprobe (yoksa ffmpeg) ile akış bilgisi çıkarır."""
+        if not data:
             return None
         fd, tmp_path = tempfile.mkstemp(prefix="va_probe_", suffix=".bin")
         try:
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
-            result = subprocess.run(
-                [
-                    "ffprobe",
-                    "-v",
-                    "error",
-                    "-show_streams",
-                    "-of",
-                    "json",
-                    tmp_path,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=20,
-            )
-            if result.returncode != 0 or not result.stdout.strip():
-                return None
-            info = json.loads(result.stdout)
-        except Exception:
+        except OSError:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
             return None
+        try:
+            return probe_file_details(tmp_path)
         finally:
             try:
                 os.unlink(tmp_path)
             except OSError:
                 pass
 
-        streams = info.get("streams") or []
-        has_video = any(str(stream.get("codec_type")) == "video" for stream in streams)
-        has_audio = any(str(stream.get("codec_type")) == "audio" for stream in streams)
-        width = height = 0
-        for stream in streams:
-            if str(stream.get("codec_type")) != "video":
-                continue
-            try:
-                stream_height = int(stream.get("height") or 0)
-                stream_width = int(stream.get("width") or 0)
-            except (TypeError, ValueError):
-                stream_height = stream_width = 0
-            if stream_height > height:
-                height = stream_height
-                width = stream_width
-        return MediaProbe(
-            has_video=has_video,
-            has_audio=has_audio,
-            width=width,
-            height=height,
-            heights=(height,) if height else (),
-            source="ffprobe",
-        )
-
     @staticmethod
     def _probe_file_streams(path: str) -> tuple[bool, bool] | None:
         """Yerel dosyadaki gerçek ses/görüntü akışlarını ffprobe ile döndürür.
 
         Kapak resmi gibi ``attached_pic`` görüntü akışları video sayılmaz.
-        ffprobe yoksa veya dosya okunamazsa ``None`` döner.
+        ffprobe yoksa gömülü ffmpeg'in ``-i`` çıktısı kullanılır; o da yoksa
+        veya dosya okunamazsa ``None`` döner.
         """
-        if not path or not shutil.which("ffprobe"):
+        if not path:
             return None
-        try:
-            result = subprocess.run(
-                [
-                    "ffprobe",
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "stream=codec_type,disposition",
-                    "-of",
-                    "json",
-                    path,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if result.returncode != 0 or not result.stdout.strip():
-            return None
-        try:
-            info = json.loads(result.stdout)
-        except (TypeError, ValueError):
-            return None
-        streams = info.get("streams") or []
-        has_video = False
-        has_audio = False
-        for stream in streams:
-            if not isinstance(stream, dict):
-                continue
-            codec_type = str(stream.get("codec_type") or "").lower()
-            if codec_type == "audio":
-                has_audio = True
-            elif codec_type == "video":
-                disposition = stream.get("disposition") or {}
-                if not bool(disposition.get("attached_pic")):
-                    has_video = True
-        return has_video, has_audio
+        return probe_file_streams(path)
 
-    @staticmethod
-    def _probe_with_ytdlp(url: str, referer: str) -> MediaProbe | None:
+    def _probe_with_ytdlp(self, url: str, referer: str) -> MediaProbe | None:
         """Yerleşik ayrıştırıcı yetersizse yt-dlp meta verisini kullanır."""
         if not url:
             return None
@@ -1105,8 +1136,8 @@ class DownloadManager:
             if audio_url:
                 log.info(
                     "Yakalama ses+görüntü olarak eşleştirildi: %s + %s",
-                    anchor.url[:120],
-                    audio_url[:120],
+                    redact_url(anchor.url, 120),
+                    redact_url(audio_url, 120),
                 )
             return task, False
 
@@ -1140,21 +1171,18 @@ class DownloadManager:
 
     def remove_capture(self, capture_id: str) -> None:
         with self.lock:
-            self._dirty = True
             self._snapshot_cache = None
             self.captures = [item for item in self.captures if item.id != capture_id]
             self._save_locked()
 
     def clear_captures(self) -> None:
         with self.lock:
-            self._dirty = True
             self._snapshot_cache = None
             self.captures = []
             self._save_locked()
 
     def pause_task(self, task_id: str) -> None:
         with self.lock:
-            self._dirty = True
             self._snapshot_cache = None
             task = self.tasks.get(task_id)
             if task is None:
@@ -1179,7 +1207,6 @@ class DownloadManager:
 
     def resume_task(self, task_id: str) -> None:
         with self.lock:
-            self._dirty = True
             self._snapshot_cache = None
             task = self.tasks.get(task_id)
             if task is None or task.status not in {"paused", "error", "canceled"}:
@@ -1201,7 +1228,6 @@ class DownloadManager:
 
     def cancel_task(self, task_id: str) -> None:
         with self.lock:
-            self._dirty = True
             self._snapshot_cache = None
             task = self.tasks.get(task_id)
             if task is None:
@@ -1229,7 +1255,6 @@ class DownloadManager:
 
     def retry_task(self, task_id: str) -> None:
         with self.lock:
-            self._dirty = True
             self._snapshot_cache = None
             task = self.tasks.get(task_id)
             if task is None:
@@ -1256,7 +1281,6 @@ class DownloadManager:
 
     def remove_task(self, task_id: str) -> bool:
         with self.lock:
-            self._dirty = True
             self._snapshot_cache = None
             task = self.tasks.get(task_id)
             if task is None:
@@ -1270,7 +1294,6 @@ class DownloadManager:
 
     def clear_completed(self) -> None:
         with self.lock:
-            self._dirty = True
             self._snapshot_cache = None
             self.tasks = {
                 task_id: task
@@ -1281,7 +1304,6 @@ class DownloadManager:
 
     def clear_finished(self) -> None:
         with self.lock:
-            self._dirty = True
             self._snapshot_cache = None
             keep: dict[str, DownloadTask] = {}
             for task_id, task in self.tasks.items():
@@ -1292,6 +1314,22 @@ class DownloadManager:
                 keep[task_id] = task
             self.tasks = keep
             self._save_locked()
+
+    def set_priority(self, task_id: str, priority: str) -> bool:
+        """Görevin önceliğini ayarlar (low/normal/high)."""
+        value = str(priority or "").strip().lower()
+        if value not in PRIORITY_VALUES:
+            return False
+        with self.lock:
+            task = self.tasks.get(task_id)
+            if task is None:
+                return False
+            task.priority = value
+            task.updated_at = now()
+            self._snapshot_cache = None
+            self._save_locked(throttle=True)
+            self._wake.set()
+            return True
 
     def move_task(self, task_id: str, direction: int) -> bool:
         """Görevi kuyrukta yukarı (-1) veya aşağı (+1) taşır.
@@ -1314,7 +1352,6 @@ class DownloadManager:
             ordered = [(k, v) for k, v in self.tasks.items()]
             ordered[idx], ordered[new_idx] = ordered[new_idx], ordered[idx]
             self.tasks = {k: v for k, v in ordered}
-            self._dirty = True
             self._snapshot_cache = None
             self._save_locked(throttle=True)
             return True
@@ -1335,6 +1372,8 @@ class DownloadManager:
                     return (tsk.total or 0,)
                 if key == "title":
                     return (tsk.display_title().lower(),)
+                if key == "priority":
+                    return (-PRIORITY_RANK.get(str(tsk.priority or "normal"), 1), tsk.created_at)
                 return (tsk.created_at,)
 
             ordered_queued = sorted(queued_ids, key=sort_key)
@@ -1346,7 +1385,6 @@ class DownloadManager:
                 else:
                     new_order.append(tid)
             self.tasks = {tid: self.tasks[tid] for tid in new_order}
-            self._dirty = True
             self._snapshot_cache = None
             self._save_locked(throttle=True)
             return len(queued_ids)
@@ -1416,6 +1454,73 @@ class DownloadManager:
     def _cleanup_parts(self, task_id: str) -> None:
         shutil.rmtree(PARTS_DIR / task_id, ignore_errors=True)
 
+    def _record_speed_stat(self, speed: float) -> None:
+        store = getattr(self, "stats_store", None)
+        if store is None:
+            return
+        try:
+            store.record_speed(speed)
+        except Exception:
+            pass
+
+    def _record_completed_stat(self, size: int) -> None:
+        store = getattr(self, "stats_store", None)
+        if store is None:
+            return
+        try:
+            store.record_completed(max(0, int(size or 0)))
+        except Exception:
+            log.exception("Tamamlanma istatistiği yazılamadı")
+
+    def _record_error_stat(self) -> None:
+        store = getattr(self, "stats_store", None)
+        if store is None:
+            return
+        try:
+            store.record_error()
+        except Exception:
+            log.exception("Hata istatistiği yazılamadı")
+
+    def _organize_download(self, path: str) -> str:
+        """Ayar açıksa tamamlanan dosyayı türüne göre alt klasöre taşır."""
+        if not path:
+            return path
+        try:
+            if not bool(self.config.get("organize_by_type", False)):
+                return path
+        except Exception:
+            return path
+        try:
+            source = Path(path)
+            if not source.is_file():
+                return path
+            root = Path(self.config.download_dir).resolve()
+            resolved = source.resolve()
+            # Yalnızca indirme klasörünün doğrudan içindeki dosyaları taşı;
+            # kullanıcının kendi alt klasör yapısına dokunma.
+            if resolved.parent != root:
+                return path
+            category = media_category(source.name)
+            target_dir = root / category
+            if resolved.parent == target_dir.resolve():
+                return path
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target = target_dir / source.name
+            if target.exists():
+                target = unique_path(target_dir, source.name)
+            shutil.move(str(source), str(target))
+            sidecar = Path(str(source) + ".sha256")
+            if sidecar.is_file():
+                try:
+                    shutil.move(str(sidecar), str(target) + ".sha256")
+                except OSError:
+                    pass
+            log.info("Dosya türüne göre taşındı: %s -> %s", source.name, target)
+            return str(target)
+        except Exception:
+            log.exception("Dosya türüne göre klasörleme başarısız: %s", path)
+            return path
+
     def _maybe_auto_retry_locked(self, task: DownloadTask, error: object) -> bool:
         """Geçici hatada görevi geri çekilme süresiyle yeniden kuyruğa alır.
 
@@ -1474,11 +1579,22 @@ class DownloadManager:
                         max_concurrent = int(self.config.get("max_concurrent", 2) or 2)
                         if len(self.active_ids) < max_concurrent:
                             current = time.time()
-                            for task in self.tasks.values():
-                                if task.status != "queued" or task.id in self.active_ids:
-                                    continue
-                                if float(task.available_at or 0.0) > current:
-                                    continue
+                            candidates = [
+                                (index, task)
+                                for index, task in enumerate(self.tasks.values())
+                                if task.status == "queued"
+                                and task.id not in self.active_ids
+                                and float(task.available_at or 0.0) <= current
+                            ]
+                            # Öncelik: yüksek > normal > düşük; eşitlikte kuyruk sırası.
+                            candidates.sort(
+                                key=lambda item: (
+                                    -PRIORITY_RANK.get(str(item[1].priority or "normal"), 1),
+                                    item[0],
+                                )
+                            )
+                            task = candidates[0][1] if candidates else None
+                            if task is not None:
                                 task.available_at = 0.0
                                 task.status = "starting"
                                 task.detail = t("task.status.starting")
@@ -1493,7 +1609,6 @@ class DownloadManager:
                                 self.threads[task.id] = thread
                                 thread.start()
                                 started = True
-                                break
                     if started:
                         self._save_locked()
             except Exception:
@@ -1532,6 +1647,7 @@ class DownloadManager:
                 task.speed = max(0.0, float(speed or 0))
                 task.eta = max(0, int(eta or 0))
                 task.updated_at = now()
+                self._record_speed_stat(task.speed)
                 self._save_locked(throttle=True)
 
         return callback
@@ -1591,7 +1707,8 @@ class DownloadManager:
                 task = self.tasks.get(task_id)
                 if task is None:
                     return
-                text = (task.log_tail or "") + str(line).strip() + "\n"
+                safe_line = redact_text(str(line).strip(), 2000)
+                text = (task.log_tail or "") + safe_line + "\n"
                 task.log_tail = text[-8000:]
 
         return callback
@@ -1939,15 +2056,18 @@ class DownloadManager:
                     task.kind = video.kind
                 log.info(
                     "Ses akışı görüntü akışıyla eşleştirildi: %s + %s",
-                    video.url[:120],
-                    task.audio_url[:120],
+                    redact_url(video.url, 120),
+                    redact_url(task.audio_url, 120),
                 )
                 return
             combined = DownloadManager._find_combined_stream(self, task, probe=True)
             if combined and combined != task.url:
                 task.url = combined
                 task.audio_url = ""
-                log.info("Ses akışı yerine sesli birleşik akışa geçildi: %s", combined[:160])
+                log.info(
+                    "Ses akışı yerine sesli birleşik akışa geçildi: %s",
+                    redact_url(combined, 160),
+                )
             return
 
         if role == "video":
@@ -1962,15 +2082,18 @@ class DownloadManager:
                 task.audio_url = audio.url
                 log.info(
                     "Görüntü akışı ses akışıyla eşleştirildi: %s + %s",
-                    task.url[:120],
-                    audio.url[:120],
+                    redact_url(task.url, 120),
+                    redact_url(audio.url, 120),
                 )
                 return
             combined = DownloadManager._find_combined_stream(self, task, probe=True)
             if combined and combined != task.url:
                 task.url = combined
                 task.audio_url = ""
-                log.info("Sessiz akış yerine sesli birleşik akışa geçildi: %s", combined[:160])
+                log.info(
+                    "Sessiz akış yerine sesli birleşik akışa geçildi: %s",
+                    redact_url(combined, 160),
+                )
             return
 
         if role == "av":
@@ -1981,13 +2104,18 @@ class DownloadManager:
             audio = DownloadManager._find_matching_audio(self, task)
             if audio:
                 task.audio_url = audio
-                log.info("Eşleşen ses akışı bulundu: %s", audio[:160])
+                log.info(
+                    "Eşleşen ses akışı bulundu: %s", redact_url(audio, 160)
+                )
                 return
             combined = DownloadManager._find_combined_stream(self, task)
             if combined and combined != task.url:
                 task.url = combined
                 task.audio_url = ""
-                log.info("Sesli birleşik akışa geçildi: %s", combined[:160])
+                log.info(
+                    "Sesli birleşik akışa geçildi: %s",
+                    redact_url(combined, 160),
+                )
 
     def _download_one(
         self,
@@ -2024,10 +2152,11 @@ class DownloadManager:
     def _validate_final_media(self, task: DownloadTask, path: str) -> None:
         """Tamamlanan dosyada beklenen ses/görüntü akışlarını doğrular.
 
-        Video indirmelerinde iki akış da yoksa görev tamamlanmış sayılmaz;
-        böylece "sesi olmayan video" veya "görüntüsü olmayan ses" dosyası
-        sessizce başarılı görünmez. Doğrudan ses dosyaları (ör. MP3) için
-        yalnızca ses akışı yeterlidir.
+        Varsayılan olarak video indirmelerinde iki akış da beklenir; böylece
+        "sesi olmayan video" veya "görüntüsü olmayan ses" dosyası sessizce
+        başarılı görünmez. ``allow_silent_video`` açıksa görüntüsü olan
+        sessiz videolar kabul edilir. Doğrudan ses dosyaları (ör. MP3) için
+        her zaman yalnızca ses akışı yeterlidir.
         """
         streams = self._probe_file_streams(path)
         if streams is None:
@@ -2045,11 +2174,12 @@ class DownloadManager:
                     code="missing_audio",
                 )
             return
+        accept_silent = self._allow_silent_video()
         if str(task.kind or "") in {"page", "hls", "dash"}:
             missing = []
             if not has_video:
                 missing.append("görüntü")
-            if not has_audio:
+            if not has_audio and not accept_silent:
                 missing.append("ses")
             if missing:
                 hint = ""
@@ -2070,13 +2200,21 @@ class DownloadManager:
                     + hint,
                     code="missing_stream",
                 )
+            if has_video and not has_audio:
+                self._log_callback(task.id)(
+                    "Sessiz video kabul edildi (allow_silent_video açık)."
+                )
             return
         # Doğrudan bağlantı: video varsa sesi de olmalı. Yalnızca ses içeren
         # dosyalar (MP3/M4A vb.) geçerli kabul edilir.
         if has_video and not has_audio:
-            raise PermanentDownloadError(
-                "İndirilen videoda ses akışı yok; dosya tamamlanmış sayılmadı.",
-                code="missing_audio",
+            if not accept_silent:
+                raise PermanentDownloadError(
+                    "İndirilen videoda ses akışı yok; dosya tamamlanmış sayılmadı.",
+                    code="missing_audio",
+                )
+            self._log_callback(task.id)(
+                "Sessiz video kabul edildi (allow_silent_video açık)."
             )
         if not has_video and not has_audio:
             raise PermanentDownloadError(
@@ -2096,11 +2234,11 @@ class DownloadManager:
         if not video_p.is_file() or not audio_p.is_file():
             raise FileNotFoundError("Birleştirilecek video veya ses dosyası bulunamadı.")
 
-        ffmpeg_bin = shutil.which("ffmpeg")
+        ffmpeg_bin = find_ffmpeg()
         if not ffmpeg_bin:
             raise FileNotFoundError(
-                "ffmpeg bulunamadı. Video ve ses birleştirme için ffmpeg kurmalısınız "
-                "(Arch/CachyOS: sudo pacman -S ffmpeg)."
+                "ffmpeg bulunamadı. Video ve ses birleştirme için ffmpeg gerekli. "
+                "Kurulum betiğini çalıştırın: ./install.sh --prepare"
             )
 
         errors: list[str] = []
@@ -2152,8 +2290,537 @@ class DownloadManager:
         detail = next((error for error in reversed(errors) if error), "bilinmeyen hata")
         raise RuntimeError(f"FFmpeg birleştirme başarısız: {detail}")
 
-    def _run_task(self, task_id: str) -> None:
+    @staticmethod
+    def _discard_paths(paths: list[str] | tuple[str, ...]) -> None:
+        """Başarısız denemeden kalan geçici/eksik dosyaları siler."""
+        for item in paths or ():
+            if not item:
+                continue
+            try:
+                Path(item).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _run_primary(self, task: DownloadTask, task_id: str, mode: str) -> str:
+        """Birincil indirme yolunu (doğrudan, yt-dlp veya ayrı akış birleştirme) yürütür."""
         downloader = None
+        produced: list[str] = []
+        if task.audio_url:
+            # Birleştirilmiş indirme: önce video, sonra ses, sonra ffmpeg merge.
+            # video_only seçicisi, sesi olmayan akışlarda yt-dlp'nin
+            # "format bulunamadı" hatasına düşmesini engeller.
+            try:
+                video_path = self._download_one(
+                    task,
+                    task.url,
+                    task_id,
+                    video_only=True,
+                )
+                produced.append(video_path)
+                audio_path = self._download_one(
+                    task,
+                    task.audio_url,
+                    task_id,
+                    audio_only=True,
+                )
+                produced.append(audio_path)
+            except BaseException:
+                # İkinci akış indirilemezse tamamlanmış ilk dosyayı da sil;
+                # aksi hâlde indirme klasöründe sahipsiz yarım çift kalır.
+                self._discard_paths(produced)
+                raise
+            try:
+                path = self._merge_av(video_path, audio_path)
+                task.audio_url = ""  # tekrar birleştirme yapma
+            except Exception as exc:
+                if not os.path.isfile(video_path):
+                    self._discard_paths(produced)
+                    raise
+                log.warning("Ses/video birleştirilemedi: %s", exc)
+                self._log_callback(task_id)(f"Birleştirme hatası: {exc}")
+                # Video-only dosyayı başarılı sayma. Aynı sayfada sesli
+                # birleşik bir akış varsa onu dene; yoksa görevi hata yap.
+                try:
+                    combined_url = self._find_combined_stream(task, probe=True)
+                except Exception:
+                    combined_url = ""
+                if combined_url and combined_url != task.url:
+                    log.info(
+                        "Birleştirme yerine sesli birleşik akış deneniyor: %s",
+                        combined_url[:160],
+                    )
+                    try:
+                        path = self._download_one(task, combined_url, task_id)
+                    except BaseException:
+                        self._discard_paths([video_path, audio_path])
+                        raise
+                    self._discard_paths([video_path, audio_path])
+                else:
+                    task.audio_url = ""
+                    self._log_callback(task_id)(
+                        f"Birleştirilemeyen dosyalar: {video_path}, {audio_path}"
+                    )
+                    self._discard_paths([video_path, audio_path])
+                    raise PermanentDownloadError(
+                        "Ses ve görüntü birleştirilemedi; eksik dosya "
+                        "tamamlanmış sayılmadı.",
+                        code="merge_failed",
+                    ) from exc
+                task.audio_url = ""
+            produced.append(path)
+        else:
+            if mode == "direct":
+                downloader = DirectDownloader(
+                    task,
+                    self.config,
+                    self._progress_callback(task_id),
+                    self._status_callback(task_id),
+                    self._title_callback(task_id),
+                    self._log_callback(task_id),
+                    shared_limiter=self.bandwidth_limiter,
+                )
+            else:
+                downloader = YtDlpDownloader(
+                    task,
+                    self.config,
+                    self._progress_callback(task_id),
+                    self._status_callback(task_id),
+                    self._log_callback(task_id),
+                    self._metadata_callback(task_id),
+                )
+
+            with self.lock:
+                self.controllers[task_id] = downloader
+                if task_id in self.pause_requested:
+                    downloader.pause()
+                if task_id in self.cancel_requested:
+                    downloader.cancel()
+
+            try:
+                path = downloader.run()
+            except NotDirectError:
+                if mode != "direct":
+                    raise
+                log.info("Doğrudan indirme başarısız, yt-dlp'ye geçiliyor: %s", task_id)
+                with self.lock:
+                    task.kind = "page"
+                    task.detail = t("task.detail.trying_page")
+                downloader = YtDlpDownloader(
+                    task,
+                    self.config,
+                    self._progress_callback(task_id),
+                    self._status_callback(task_id),
+                    self._log_callback(task_id),
+                    self._metadata_callback(task_id),
+                )
+                with self.lock:
+                    self.controllers[task_id] = downloader
+                    if task_id in self.pause_requested:
+                        downloader.pause()
+                    if task_id in self.cancel_requested:
+                        downloader.cancel()
+                path = downloader.run()
+            produced.append(path)
+
+        # Son güvenlik kontrolü: video indirmelerinde hem ses hem görüntü
+        # akışı bulunmalı. Eksik dosya "tamamlandı" olarak işaretlenmez.
+        try:
+            self._validate_final_media(task, path)
+        except BaseException:
+            self._discard_paths(produced)
+            raise
+        return path
+
+    def _validate_network_target(self, url: str) -> None:
+        """İndirme hedefini SSRF'ye karşı denetler; engellenirse kalıcı hata verir."""
+        if not url:
+            return
+        try:
+            validate_url(url, allow_private=self._allow_local_network(), resolve=True)
+        except BlockedUrlError as exc:
+            raise PermanentDownloadError(str(exc), code="blocked_url") from exc
+
+    def _should_try_fallback(self, error: BaseException, task_id: str) -> bool:
+        """Hatanın ardından ffmpeg/sayfa tarama yedeğinin denenip denenmeyeceği."""
+        if task_id in self.cancel_requested or task_id in self.pause_requested:
+            return False
+        if isinstance(error, (DrmProtectedError, DiskSpaceError, PermissionDeniedError)):
+            return False
+        code = str(getattr(error, "code", "") or "").lower()
+        if code in {
+            "drm",
+            "disk_space",
+            "permission",
+            "permission_denied",
+            "read_only",
+            "blocked_url",
+        }:
+            return False
+        text = str(error or "").lower()
+        tokens = (
+            "drm",
+            "widevine",
+            "playready",
+            "fairplay",
+            "sample-aes",
+            "no space left",
+            "disk full",
+            "enospc",
+            "read-only file system",
+            "quota exceeded",
+        )
+        if any(token in text for token in tokens):
+            return False
+        return True
+
+    def _check_fallback_stop(self, task_id: str) -> None:
+        if task_id in self.cancel_requested:
+            raise TaskCanceled()
+        if task_id in self.pause_requested:
+            raise TaskPaused()
+
+    def _run_ffmpeg_candidate(
+        self,
+        task_id: str,
+        task: DownloadTask,
+        url: str,
+        audio_url: str = "",
+    ) -> str:
+        """Tek bir adayı ffmpeg yedeğiyle indirir, doğrular ve yolu döndürür."""
+        self._check_fallback_stop(task_id)
+        fallback = FfmpegDownloader(
+            task,
+            self.config,
+            self._progress_callback(task_id),
+            self._status_callback(task_id),
+            self._log_callback(task_id),
+            url=url,
+            audio_url=audio_url,
+        )
+        with self.lock:
+            self.controllers[task_id] = fallback
+            if task_id in self.pause_requested:
+                fallback.pause()
+            if task_id in self.cancel_requested:
+                fallback.cancel()
+        try:
+            path = fallback.run()
+            if not path:
+                raise FallbackError("FFmpeg boş dosya yolu döndürdü.")
+            try:
+                self._validate_final_media(task, path)
+            except BaseException:
+                self._discard_paths([path])
+                raise
+            return path
+        except FallbackPaused as exc:
+            fallback.cleanup()
+            raise TaskPaused() from exc
+        except FallbackCanceled as exc:
+            fallback.cleanup()
+            raise TaskCanceled() from exc
+        except BaseException:
+            fallback.cleanup()
+            raise
+
+    def _recover_via_page_ytdlp(
+        self,
+        task_id: str,
+        task: DownloadTask,
+        source_url: str,
+    ) -> str:
+        """Medya adresi çalışmazsa asıl video sayfasını yt-dlp ile indirmeyi dener.
+
+        Yakalanan CDN/DASH adresleri (ör. okcdn.ru) kısa ömürlü imzalı olabilir
+        ve HTTP 400/403 döndürebilir. Görevin sayfa adresi hâlâ geçerliyse
+        yt-dlp sayfadaki iframe'leri ve site çıkarıcılarını (ör.
+        ``ok.ru/videoembed``) kullanarak videoyu bulabilir.
+        """
+        pages: list[str] = []
+        seen: set[str] = set()
+        for raw in (
+            getattr(task, "page_url", ""),
+            getattr(task, "referer", ""),
+        ):
+            page = str(raw or "").strip()
+            if not is_http_url(page):
+                continue
+            if DownloadManager._same_page(page, source_url):
+                continue
+            key = DownloadManager._page_key(page) or page
+            if key in seen:
+                continue
+            seen.add(key)
+            pages.append(page)
+        if not pages:
+            return ""
+
+        quality = str(task.quality or "best")
+        original_title = str(task.title or "").strip()
+        for page in pages:
+            self._check_fallback_stop(task_id)
+            self._log_callback(task_id)(
+                f"Video sayfası yt-dlp ile deneniyor: {page[:200]}"
+            )
+            self._status_callback(task_id)("analyzing", t("task.detail.analyzing"))
+            page_kind = (
+                task.kind
+                if task.kind in {"hls", "dash", "direct"}
+                else "direct"
+            )
+            page_task = replace(
+                task,
+                url=page,
+                audio_url="",
+                referer="",
+                kind=page_kind,
+            )
+            def metadata_cb(
+                metadata: dict,
+                _title: str = original_title,
+                _cb=self._metadata_callback(task_id),
+            ) -> None:
+                cleaned = dict(metadata or {})
+                # Sayfa çıkarıcıları bazen anlamsız başlık (ör. alan adı)
+                # döndürür; kullanıcının gördüğü anlamlı görev başlığını koru.
+                if _title and not is_http_url(_title):
+                    cleaned["title"] = _title
+                _cb(cleaned)
+
+            downloader = YtDlpDownloader(
+                page_task,
+                self.config,
+                self._progress_callback(task_id),
+                self._status_callback(task_id),
+                self._log_callback(task_id),
+                metadata_cb,
+                audio_only=(quality == "audio"),
+            )
+            with self.lock:
+                self.controllers[task_id] = downloader
+                if task_id in self.pause_requested:
+                    downloader.pause()
+                if task_id in self.cancel_requested:
+                    downloader.cancel()
+            try:
+                path = downloader.run()
+            except YtPaused as exc:
+                raise TaskPaused() from exc
+            except YtCanceled as exc:
+                raise TaskCanceled() from exc
+            except Exception as exc:
+                self._check_fallback_stop(task_id)
+                self._log_callback(task_id)(f"Sayfa yt-dlp başarısız: {exc}")
+                continue
+            self._check_fallback_stop(task_id)
+            try:
+                self._validate_final_media(task, path)
+            except Exception as exc:
+                self._discard_paths([path])
+                self._log_callback(task_id)(
+                    f"Sayfa indirmesi doğrulanamadı: {exc}"
+                )
+                continue
+            with self.lock:
+                task.url = page
+                task.kind = "page"
+                task.audio_url = ""
+                if DownloadManager._same_page(task.referer, page):
+                    task.referer = ""
+                task.updated_at = now()
+            self._log_callback(task_id)("Video sayfasından indirme başarılı.")
+            return path
+        return ""
+
+    def _recover_with_fallback(
+        self,
+        task_id: str,
+        task: DownloadTask,
+        primary_error: BaseException,
+        *,
+        source_url: str,
+        source_audio_url: str,
+    ) -> str:
+        """Birincil indirme başarısız olunca ffmpeg ve sayfa taramasıyla kurtarır.
+
+        Sıra: (1) ana adres + varsa eşleşen ses adresi, (2) görev sayfası ve
+        kaynak adres taranarak bulunan HLS/DASH/direct adaylar ve ayrı
+        ses/görüntü çiftleri. Başarılı olursa dosya yolunu, olmazsa boş metni
+        döndürür. Duraklatma/iptal istisnaları çağırana iletilir.
+        """
+        self._check_fallback_stop(task_id)
+        if not FfmpegDownloader.available():
+            self._log_callback(task_id)(
+                "ffmpeg bulunamadı; alternatif indirme yöntemi kullanılamıyor."
+            )
+            return ""
+        log.info(
+            "Ana indirme başarısız, ffmpeg yedeği deneniyor: %s (%s)",
+            task_id,
+            primary_error,
+        )
+        self._log_callback(task_id)(f"Ana indirme başarısız: {primary_error}")
+        self._status_callback(task_id)("downloading", t("task.detail.fallback"))
+
+        quality = str(task.quality or "best")
+        attempted: set[tuple[str, str]] = set()
+        attempts = 0
+        errors: list[str] = []
+
+        def try_candidate(url: str, audio_url: str = "", context: str = "") -> str:
+            nonlocal attempts
+            self._check_fallback_stop(task_id)
+            video = str(url or "").strip()
+            audio = str(audio_url or "").strip()
+            if audio == video:
+                audio = ""
+            if quality == "audio":
+                # Ses kalitesinde ayrı ses adresi varsa onu doğrudan indir;
+                # görüntü varyantından ses çıkarmaya çalışmak boşa gider.
+                if audio and is_http_url(audio):
+                    video = audio
+                audio = ""
+            if not is_http_url(video):
+                return ""
+            allow_local = self._allow_local_network()
+            if not url_allowed(video, allow_private=allow_local):
+                self._log_callback(task_id)(
+                    f"Güvenlik: yerel ağ adresi atlandı: {redact_url(video, 160)}"
+                )
+                return ""
+            if audio and not url_allowed(audio, allow_private=allow_local):
+                audio = ""
+            key = (video, audio)
+            if key in attempted or attempts >= MAX_FALLBACK_CANDIDATES:
+                return ""
+            attempted.add(key)
+            attempts += 1
+            suffix = f" + {redact_url(audio, 160)}" if audio else ""
+            self._log_callback(task_id)(
+                f"FFmpeg yedeği ({attempts}/{MAX_FALLBACK_CANDIDATES}) "
+                f"[{context or 'aday'}]: {redact_url(video, 200)}{suffix}"
+            )
+            try:
+                path = self._run_ffmpeg_candidate(task_id, task, video, audio)
+            except (TaskPaused, TaskCanceled):
+                raise
+            except Exception as exc:
+                errors.append(str(exc))
+                self._log_callback(task_id)(f"FFmpeg yedeği başarısız: {exc}")
+                self._status_callback(task_id)(
+                    "downloading", t("task.detail.fallback")
+                )
+                return ""
+            with self.lock:
+                task.url = video
+                task.audio_url = ""
+                task.updated_at = now()
+            self._log_callback(task_id)("FFmpeg yedeği başarılı.")
+            return path
+
+        # 1) Ana adres (ve varsa eşleşen ses adresi) ffmpeg ile denenir.
+        path = try_candidate(source_url, source_audio_url, "ana adres")
+        if path:
+            return path
+        if source_audio_url and source_url and quality != "audio":
+            # FfmpegDownloader çift modda başarısız olursa aynı adresi tek
+            # başına da dener; bu anahtarı ikinci kez denemeyi engelle.
+            attempted.add((str(source_url).strip(), ""))
+
+        # 1.5) Ana adres çalışmadıysa (ör. süresi dolmuş imzalı CDN adresi)
+        # asıl video sayfasını yt-dlp ile çöz: iframe ve site çıkarıcıları
+        # (ok.ru/videoembed gibi) bu yoldan çalışır.
+        path = self._recover_via_page_ytdlp(task_id, task, source_url)
+        if path:
+            return path
+
+        # 2) Sayfa kaynağı taranır: HTML/JS içindeki manifest ve medya
+        # adresleri ile HLS master listelerindeki ayrı ses/görüntü çiftleri.
+        referer = str(task.referer or "").strip()
+        page_url = str(task.page_url or "").strip()
+        sniff_pages: list[str] = []
+        for page in (page_url, referer, source_url):
+            if is_http_url(page) and page not in sniff_pages:
+                sniff_pages.append(page)
+
+        for page in sniff_pages:
+            self._check_fallback_stop(task_id)
+            if attempts >= MAX_FALLBACK_CANDIDATES:
+                break
+            self._status_callback(task_id)("analyzing", t("task.detail.sniffing"))
+            self._log_callback(task_id)(f"Sayfa taranıyor: {page[:200]}")
+            try:
+                streams = sniff_page(
+                    page,
+                    config=self.config,
+                    referer=referer if referer and referer != page else "",
+                )
+            except Exception as exc:
+                self._log_callback(task_id)(f"Sayfa taraması başarısız: {exc}")
+                streams = []
+            if not streams:
+                self._log_callback(task_id)("Sayfada medya bağlantısı bulunamadı.")
+                continue
+            self._log_callback(task_id)(
+                f"Sayfada {len(streams)} medya bağlantısı bulundu."
+            )
+            self._status_callback(task_id)("downloading", t("task.detail.fallback"))
+
+            # HLS master listelerini şimdiden çöz: ayrı ses/görüntü çiftleri
+            # tek URL denemesinden daha güvenilirdir.
+            for stream in streams[:5]:
+                if attempts >= MAX_FALLBACK_CANDIDATES:
+                    break
+                if stream.kind not in {"hls", "dash"}:
+                    continue
+                stream_referer = page if page != stream.url else (referer or "")
+                try:
+                    if stream.kind == "dash":
+                        pairs = fetch_dash_candidates(
+                            stream.url,
+                            config=self.config,
+                            referer=stream_referer,
+                            quality=quality,
+                        )
+                    else:
+                        pairs = fetch_hls_candidates(
+                            stream.url,
+                            config=self.config,
+                            referer=stream_referer,
+                            quality=quality,
+                        )
+                except Exception:
+                    pairs = []
+                for pair in pairs[:3]:
+                    path = try_candidate(pair.url, pair.audio_url, pair.kind or stream.kind)
+                    if path:
+                        return path
+                    if attempts >= MAX_FALLBACK_CANDIDATES:
+                        break
+
+            for candidate in build_download_candidates(
+                streams,
+                audio_only=(quality == "audio"),
+            ):
+                if attempts >= MAX_FALLBACK_CANDIDATES:
+                    break
+                path = try_candidate(
+                    candidate.url,
+                    candidate.audio_url,
+                    candidate.kind or "sayfa",
+                )
+                if path:
+                    return path
+
+        if errors:
+            log.info(
+                "FFmpeg yedeği başarısız oldu (%s deneme): %s",
+                len(errors),
+                errors[-1],
+            )
+        return ""
+
+    def _run_task(self, task_id: str) -> None:
         task = self.get_task(task_id)
         if task is None:
             with self.lock:
@@ -2168,6 +2835,9 @@ class DownloadManager:
 
             mode = self._mode_for(task)
             log.info("Görev başlıyor: %s mod=%s", task_id, mode)
+            self._validate_network_target(str(task.url or ""))
+            if task.audio_url:
+                self._validate_network_target(str(task.audio_url))
 
             # Ses+görüntü eşleştirme: kullanıcı ister ses-only ister
             # görüntü-only yakalamayı seçsin, aynı sayfadaki tamamlayıcı akışı
@@ -2180,112 +2850,39 @@ class DownloadManager:
                 except Exception:
                     log.exception("Ses/görüntü eşleştirmesi başarısız: %s", task_id)
 
-            if task.audio_url:
-                # Birleştirilmiş indirme: önce video, sonra ses, sonra ffmpeg merge.
-                # video_only seçicisi, sesi olmayan akışlarda yt-dlp'nin
-                # "format bulunamadı" hatasına düşmesini engeller.
-                video_path = self._download_one(
-                    task,
-                    task.url,
+            source_url = str(task.url or "")
+            source_audio_url = str(task.audio_url or "")
+            try:
+                path = self._run_primary(task, task_id, mode)
+            except (TaskPaused, DirectPaused, YtPaused, FallbackPaused):
+                raise
+            except (TaskCanceled, DirectCanceled, YtCanceled, FallbackCanceled):
+                raise
+            except Exception as primary_error:
+                if task_id in self.cancel_requested:
+                    raise TaskCanceled()
+                if task_id in self.pause_requested:
+                    raise TaskPaused()
+                if not self._should_try_fallback(primary_error, task_id):
+                    raise
+                path = self._recover_with_fallback(
                     task_id,
-                    video_only=True,
+                    task,
+                    primary_error,
+                    source_url=source_url,
+                    source_audio_url=source_audio_url,
                 )
-                audio_path = self._download_one(task, task.audio_url, task_id, audio_only=True)
-                try:
-                    path = self._merge_av(video_path, audio_path)
-                    task.audio_url = ""  # tekrar birleştirme yapma
-                except Exception as exc:
-                    if not os.path.isfile(video_path):
-                        raise
-                    log.warning("Ses/video birleştirilemedi: %s", exc)
-                    self._log_callback(task_id)(f"Birleştirme hatası: {exc}")
-                    # Video-only dosyayı başarılı sayma. Aynı sayfada sesli
-                    # birleşik bir akış varsa onu dene; yoksa görevi hata yap.
-                    combined_url = self._find_combined_stream(task, probe=True)
-                    if combined_url and combined_url != task.url:
-                        log.info(
-                            "Birleştirme yerine sesli birleşik akış deneniyor: %s",
-                            combined_url[:160],
-                        )
-                        path = self._download_one(task, combined_url, task_id)
-                        for source in (video_path, audio_path):
-                            try:
-                                Path(source).unlink(missing_ok=True)
-                            except OSError:
-                                pass
-                    else:
-                        task.audio_url = ""
-                        self._log_callback(task_id)(
-                            f"Birleştirilemeyen dosyalar: {video_path}, {audio_path}"
-                        )
-                        raise PermanentDownloadError(
-                            "Ses ve görüntü birleştirilemedi; eksik dosya "
-                            "tamamlanmış sayılmadı.",
-                            code="merge_failed",
-                        ) from exc
-                    task.audio_url = ""
-            else:
-                if mode == "direct":
-                    downloader = DirectDownloader(
-                        task,
-                        self.config,
-                        self._progress_callback(task_id),
-                        self._status_callback(task_id),
-                        self._title_callback(task_id),
-                        self._log_callback(task_id),
-                    )
-                else:
-                    downloader = YtDlpDownloader(
-                        task,
-                        self.config,
-                        self._progress_callback(task_id),
-                        self._status_callback(task_id),
-                        self._log_callback(task_id),
-                        self._metadata_callback(task_id),
-                    )
-
-                with self.lock:
-                    self.controllers[task_id] = downloader
-                    if task_id in self.pause_requested:
-                        downloader.pause()
-                    if task_id in self.cancel_requested:
-                        downloader.cancel()
-
-                try:
-                    path = downloader.run()
-                except NotDirectError:
-                    if mode != "direct":
-                        raise
-                    log.info("Doğrudan indirme başarısız, yt-dlp'ye geçiliyor: %s", task_id)
-                    with self.lock:
-                        task.kind = "page"
-                        task.detail = t("task.detail.trying_page")
-                    downloader = YtDlpDownloader(
-                        task,
-                        self.config,
-                        self._progress_callback(task_id),
-                        self._status_callback(task_id),
-                        self._log_callback(task_id),
-                        self._metadata_callback(task_id),
-                    )
-                    with self.lock:
-                        self.controllers[task_id] = downloader
-                        if task_id in self.pause_requested:
-                            downloader.pause()
-                        if task_id in self.cancel_requested:
-                            downloader.cancel()
-                    path = downloader.run()
-
-            # Son güvenlik kontrolü: video indirmelerinde hem ses hem görüntü
-            # akışı bulunmalı. Eksik dosya "tamamlandı" olarak işaretlenmez.
-            self._validate_final_media(task, path)
+                if not path:
+                    raise
 
             with self.lock:
                 if task_id in self.cancel_requested:
                     raise TaskCanceled()
+                path = self._organize_download(path)
                 task.status = "completed"
                 task.progress = 100.0
                 task.filepath = path
+                task.audio_url = ""
                 task.speed = 0.0
                 task.eta = 0
                 task.error = ""
@@ -2296,11 +2893,12 @@ class DownloadManager:
                     task.total = size
                     task.downloaded = size
                 task.updated_at = now()
+                self._record_completed_stat(size or task.downloaded)
                 self._save_locked()
                 log.info("Görev tamamlandı: %s -> %s", task_id, path)
                 self._check_finish_action_locked()
 
-        except (TaskPaused, DirectPaused, YtPaused):
+        except (TaskPaused, DirectPaused, YtPaused, FallbackPaused):
             with self.lock:
                 task = self.tasks.get(task_id)
                 if task is not None:
@@ -2312,10 +2910,13 @@ class DownloadManager:
                 self._save_locked()
             log.info("Görev duraklatıldı: %s", task_id)
 
-        except (TaskCanceled, DirectCanceled, YtCanceled):
-            if downloader is not None:
+        except (TaskCanceled, DirectCanceled, YtCanceled, FallbackCanceled):
+            with self.lock:
+                controller = self.controllers.get(task_id)
+            cleanup = getattr(controller, "cleanup", None)
+            if callable(cleanup):
                 try:
-                    downloader.cleanup()
+                    cleanup()
                 except Exception:
                     log.exception("İptal temizliği başarısız")
             with self.lock:
@@ -2344,18 +2945,25 @@ class DownloadManager:
                         task.detail = t("task.status.paused")
                     else:
                         retried = self._maybe_auto_retry_locked(task, exc)
-                    task.error = str(exc)
+                    task.error = clean_error(redact_text(str(exc)))
                     task.speed = 0.0
                     task.eta = 0
                     if not retried and task.status not in {"canceled", "paused"}:
                         task.status = "error"
                         task.detail = t("task.status.error")
+                        self._record_error_stat()
                     task.updated_at = now()
                 self._save_locked()
             if retried:
-                log.warning("Görev otomatik yeniden denemeye alındı %s: %s", task_id, exc)
+                log.warning(
+                    "Görev otomatik yeniden denemeye alındı %s: %s",
+                    task_id,
+                    redact_text(str(exc)),
+                )
             else:
-                log.warning("Görev hatası %s: %s", task_id, exc)
+                log.warning(
+                    "Görev hatası %s: %s", task_id, redact_text(str(exc))
+                )
 
         except Exception as exc:
             log.exception("Beklenmeyen görev hatası: %s", task_id)
@@ -2363,11 +2971,14 @@ class DownloadManager:
                 task = self.tasks.get(task_id)
                 if task is not None:
                     task.status = "error"
-                    task.error = f"Beklenmeyen hata: {exc}"
+                    task.error = clean_error(
+                        redact_text(f"Beklenmeyen hata: {exc}")
+                    )
                     task.speed = 0.0
                     task.eta = 0
                     task.detail = t("task.status.error")
                     task.updated_at = now()
+                    self._record_error_stat()
                 self._save_locked()
 
         finally:

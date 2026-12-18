@@ -8,17 +8,20 @@ from pathlib import Path
 from tkinter import filedialog, ttk
 
 from core.config import (
+    API_TOKEN_MIN_LENGTH,
     DATA_DIR,
     DEFAULT_DOWNLOAD_DIR,
     LOG_DIR,
     PROJECT_DIR,
     VERSION,
+    generate_api_token,
 )
 from core.models import QUALITY_LABELS
 from core.utils import open_path
 from core.i18n import available_languages, current_language, t
 
 from .theme import (
+    ACCENT,
     BG,
     BG_SOFT,
     BORDER,
@@ -78,6 +81,14 @@ class SettingsPage(tk.Frame):
             anchor="w",
         )
         self.save_status.pack(side="left")
+        tk.Label(
+            bottom,
+            text=t("settings.save_hint"),
+            bg=BG,
+            fg=MUTED,
+            font=font(8),
+            anchor="w",
+        ).pack(side="left", padx=(10, 0))
         self.save_button = make_button(
             bottom,
             t("settings.save_button"),
@@ -93,14 +104,21 @@ class SettingsPage(tk.Frame):
         self.scroll.pack(fill="both", expand=True)
         content = self.scroll.inner
 
-        self._build_download_section(content)
-        self._build_behavior_section(content)
-        self._build_maintenance_section(content)
+        self._build_basic_section(content)
+        self._build_advanced_toggle(content)
+        self.advanced_container = tk.Frame(content, bg=BG)
+        self._build_advanced_download_section(self.advanced_container)
+        self._build_advanced_behavior_section(self.advanced_container)
+        self._build_maintenance_section(self.advanced_container)
         self._build_about_section(content)
+        self._about_card = self._last_section_card
+        self._advanced_visible = bool(self.app.cfg.get("show_advanced_settings", False))
+        self._apply_advanced_visibility()
 
     def _section(self, parent: tk.Misc, title: str, subtitle: str = "") -> tk.Frame:
         card = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
         card.pack(fill="x", pady=(0, 14))
+        self._last_section_card = card
         inner = tk.Frame(card, bg=CARD)
         inner.pack(fill="x", padx=18, pady=16)
 
@@ -150,13 +168,163 @@ class SettingsPage(tk.Frame):
             bd=0,
             highlightthickness=1,
             highlightbackground=BORDER,
-            highlightcolor="#6d8dff",
+            highlightcolor=ACCENT,
             font=font(10),
             width=width,
             justify=justify,
         )
 
-    def _build_download_section(self, parent: tk.Misc) -> None:
+    def _build_basic_section(self, parent: tk.Misc) -> None:
+        body = self._section(
+            parent,
+            t("settings.section.basic"),
+            t("settings.section.basic_subtitle"),
+        )
+
+        row = self._row(body, t("settings.download_folder"), t("settings.download_folder_hint"))
+        controls = tk.Frame(row, bg=CARD)
+        controls.pack(side="right", padx=(16, 0))
+        self.folder_entry = self._entry(controls, width=34)
+        self.folder_entry.pack(side="left", ipady=6, ipadx=4)
+        make_button(controls, t("settings.browse"), self.browse_folder, kind="ghost", size=8, bg=CARD).pack(
+            side="left", padx=(6, 0)
+        )
+        make_button(controls, t("settings.open"), self.open_download_folder, kind="ghost", size=8, bg=CARD).pack(
+            side="left", padx=(4, 0)
+        )
+
+        row = self._row(body, t("settings.quality"), t("settings.quality_hint"))
+        self.quality_combo = ttk.Combobox(
+            row,
+            state="readonly",
+            values=[QUALITY_TO_LABEL[code] for code in QUALITY_ORDER],
+            width=18,
+            font=font(10),
+        )
+        self.quality_combo.pack(side="right", padx=(16, 0), ipady=2)
+
+        self.notify_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            body,
+            text=t("settings.notify_captures"),
+            variable=self.notify_var,
+            style="TCheckbutton",
+        ).pack(fill="x", pady=(0, 6))
+        self.notify_downloads_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            body,
+            text=t("settings.notify_downloads"),
+            variable=self.notify_downloads_var,
+            style="TCheckbutton",
+        ).pack(fill="x", pady=(0, 6))
+        self.close_to_tray_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            body,
+            text=t("settings.close_to_tray"),
+            variable=self.close_to_tray_var,
+            style="TCheckbutton",
+        ).pack(fill="x", pady=(0, 3))
+        tk.Label(
+            body,
+            text=t("settings.close_to_tray_hint"),
+            bg=CARD,
+            fg=MUTED,
+            font=font(8),
+            anchor="w",
+            justify="left",
+            wraplength=720,
+        ).pack(fill="x", padx=(24, 0), pady=(0, 8))
+        self.clipboard_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            body,
+            text=t("settings.watch_clipboard"),
+            variable=self.clipboard_var,
+            style="TCheckbutton",
+        ).pack(fill="x", pady=(0, 12))
+
+        theme_row = self._row(body, t("settings.theme"), t("settings.theme_hint"))
+        self.theme_combo = ttk.Combobox(
+            theme_row,
+            state="readonly",
+            values=[t("settings.theme.dark"), t("settings.theme.light")],
+            width=12,
+            font=font(10),
+        )
+        self.theme_combo.pack(side="right")
+
+        language_row = self._row(body, t("language.label"), t("language.hint"))
+        self.language_combo = ttk.Combobox(
+            language_row,
+            state="readonly",
+            values=list(available_languages().values()),
+            width=12,
+            font=font(10),
+        )
+        self.language_combo.pack(side="right")
+
+    def _build_advanced_toggle(self, parent: tk.Misc) -> None:
+        card = tk.Frame(parent, bg=BG_SOFT, highlightthickness=1, highlightbackground=BORDER)
+        card.pack(fill="x", pady=(0, 14))
+        inner = tk.Frame(card, bg=BG_SOFT)
+        inner.pack(fill="x", padx=18, pady=14)
+
+        texts = tk.Frame(inner, bg=BG_SOFT)
+        texts.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            texts,
+            text=t("settings.section.advanced"),
+            bg=BG_SOFT,
+            fg=TEXT,
+            font=font(11, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            texts,
+            text=t("settings.advanced_hint"),
+            bg=BG_SOFT,
+            fg=MUTED,
+            font=font(8),
+            anchor="w",
+            justify="left",
+            wraplength=500,
+        ).pack(fill="x", pady=(3, 0))
+
+        self.advanced_button = make_button(
+            inner,
+            "",
+            self.toggle_advanced,
+            kind="ghost",
+            size=9,
+            bg=BG_SOFT,
+            padx=14,
+            pady=7,
+        )
+        self.advanced_button.pack(side="right", padx=(12, 0))
+
+    def _advanced_button_text(self, visible: bool) -> str:
+        key = "settings.advanced_hide" if visible else "settings.advanced_toggle"
+        return f"{'▾' if visible else '▸'}  {t(key)}"
+
+    def toggle_advanced(self) -> None:
+        self._advanced_visible = not bool(getattr(self, "_advanced_visible", False))
+        self._apply_advanced_visibility()
+        try:
+            self.app.cfg.set("show_advanced_settings", self._advanced_visible)
+            self.app.cfg.save()
+        except Exception:
+            pass
+
+    def _apply_advanced_visibility(self) -> None:
+        visible = bool(getattr(self, "_advanced_visible", False))
+        if visible:
+            if not self.advanced_container.winfo_manager():
+                self.advanced_container.pack(fill="x", before=self._about_card)
+        elif self.advanced_container.winfo_manager():
+            self.advanced_container.pack_forget()
+        if hasattr(self, "advanced_button"):
+            self.advanced_button.configure(text=self._advanced_button_text(visible))
+
+    def _build_advanced_download_section(self, parent: tk.Misc) -> None:
         body = self._section(
             parent,
             t("settings.section.download"),
@@ -181,18 +349,6 @@ class SettingsPage(tk.Frame):
                 bg=CARD,
             ).pack(side="left", padx=(0, 6))
 
-        row = self._row(body, t("settings.download_folder"), t("settings.download_folder_hint"))
-        controls = tk.Frame(row, bg=CARD)
-        controls.pack(side="right", padx=(16, 0))
-        self.folder_entry = self._entry(controls, width=34)
-        self.folder_entry.pack(side="left", ipady=6, ipadx=4)
-        make_button(controls, t("settings.browse"), self.browse_folder, kind="ghost", size=8, bg=CARD).pack(
-            side="left", padx=(6, 0)
-        )
-        make_button(controls, t("settings.open"), self.open_download_folder, kind="ghost", size=8, bg=CARD).pack(
-            side="left", padx=(4, 0)
-        )
-
         row = self._row(body, t("settings.concurrent"), t("settings.concurrent_hint"))
         self.concurrent_combo = ttk.Combobox(
             row, state="readonly", values=[str(i) for i in range(1, 6)], width=6, font=font(10)
@@ -205,16 +361,6 @@ class SettingsPage(tk.Frame):
         )
         self.connections_combo.pack(side="right", padx=(16, 0), ipady=2)
 
-        row = self._row(body, t("settings.quality"), t("settings.quality_hint"))
-        self.quality_combo = ttk.Combobox(
-            row,
-            state="readonly",
-            values=[QUALITY_TO_LABEL[code] for code in QUALITY_ORDER],
-            width=18,
-            font=font(10),
-        )
-        self.quality_combo.pack(side="right", padx=(16, 0), ipady=2)
-
         row = self._row(body, t("settings.speed_limit"), t("settings.speed_limit_hint"))
         controls = tk.Frame(row, bg=CARD)
         controls.pack(side="right", padx=(16, 0))
@@ -225,6 +371,17 @@ class SettingsPage(tk.Frame):
         row = self._row(body, t("settings.proxy"), t("settings.proxy_hint"))
         self.proxy_entry = self._entry(row, width=30)
         self.proxy_entry.pack(side="right", padx=(16, 0), ipady=6, ipadx=4)
+
+        row = self._row(body, t("settings.cookies"), t("settings.cookies_hint"))
+        cookie_opts = get_cookie_options()
+        self.cookies_combo = ttk.Combobox(
+            row,
+            state="readonly",
+            values=[label for label, _code in cookie_opts],
+            width=14,
+            font=font(10),
+        )
+        self.cookies_combo.pack(side="right", padx=(16, 0), ipady=2)
 
         row = self._row(body, t("settings.cookies_file"), t("settings.cookies_file_hint"))
         controls = tk.Frame(row, bg=CARD)
@@ -241,10 +398,100 @@ class SettingsPage(tk.Frame):
         ).pack(side="left", padx=(6, 0))
 
         row = self._row(body, t("settings.api_token"), t("settings.api_token_hint"))
-        self.api_token_entry = self._entry(row, width=30)
-        self.api_token_entry.pack(side="right", padx=(16, 0), ipady=6, ipadx=4)
+        token_controls = tk.Frame(row, bg=CARD)
+        token_controls.pack(side="right", padx=(16, 0))
+        self.api_token_entry = self._entry(token_controls, width=22)
+        self.api_token_entry.pack(side="left", ipady=6, ipadx=4)
+        make_button(
+            token_controls,
+            t("settings.api_token_copy"),
+            self.copy_api_token,
+            kind="ghost",
+            size=8,
+            bg=CARD,
+        ).pack(side="left", padx=(6, 0))
+        make_button(
+            token_controls,
+            t("settings.api_token_generate"),
+            self.generate_new_api_token,
+            kind="ghost",
+            size=8,
+            bg=CARD,
+        ).pack(side="left", padx=(4, 0))
 
-    def _build_behavior_section(self, parent: tk.Misc) -> None:
+        self.ssl_verify_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            body,
+            text=t("settings.ssl_verify"),
+            variable=self.ssl_verify_var,
+            style="TCheckbutton",
+        ).pack(fill="x", pady=(6, 3))
+        tk.Label(
+            body,
+            text=t("settings.ssl_verify_hint"),
+            bg=CARD,
+            fg=MUTED,
+            font=font(8),
+            anchor="w",
+            justify="left",
+            wraplength=720,
+        ).pack(fill="x", padx=(24, 0), pady=(0, 6))
+
+        self.allow_local_network_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            body,
+            text=t("settings.allow_local_network"),
+            variable=self.allow_local_network_var,
+            style="TCheckbutton",
+        ).pack(fill="x", pady=(6, 3))
+        tk.Label(
+            body,
+            text=t("settings.allow_local_network_hint"),
+            bg=CARD,
+            fg=MUTED,
+            font=font(8),
+            anchor="w",
+            justify="left",
+            wraplength=720,
+        ).pack(fill="x", padx=(24, 0), pady=(0, 6))
+
+        self.organize_by_type_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            body,
+            text=t("settings.organize_by_type"),
+            variable=self.organize_by_type_var,
+            style="TCheckbutton",
+        ).pack(fill="x", pady=(6, 3))
+        tk.Label(
+            body,
+            text=t("settings.organize_by_type_hint"),
+            bg=CARD,
+            fg=MUTED,
+            font=font(8),
+            anchor="w",
+            justify="left",
+            wraplength=720,
+        ).pack(fill="x", padx=(24, 0), pady=(0, 6))
+
+        self.allow_silent_video_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            body,
+            text=t("settings.allow_silent_video"),
+            variable=self.allow_silent_video_var,
+            style="TCheckbutton",
+        ).pack(fill="x", pady=(6, 3))
+        tk.Label(
+            body,
+            text=t("settings.allow_silent_video_hint"),
+            bg=CARD,
+            fg=MUTED,
+            font=font(8),
+            anchor="w",
+            justify="left",
+            wraplength=720,
+        ).pack(fill="x", padx=(24, 0), pady=(0, 6))
+
+    def _build_advanced_behavior_section(self, parent: tk.Misc) -> None:
         body = self._section(
             parent,
             t("settings.behavior"),
@@ -303,21 +550,6 @@ class SettingsPage(tk.Frame):
         )
         self.history_combo.pack(side="right", padx=(16, 0), ipady=2)
 
-        self.notify_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            body,
-            text=t("settings.notify_captures"),
-            variable=self.notify_var,
-            style="TCheckbutton",
-        ).pack(fill="x", pady=(0, 6))
-        self.notify_downloads_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            body,
-            text=t("settings.notify_downloads"),
-            variable=self.notify_downloads_var,
-            style="TCheckbutton",
-        ).pack(fill="x", pady=(0, 6))
-
         self.capture_paused_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             body,
@@ -325,32 +557,6 @@ class SettingsPage(tk.Frame):
             variable=self.capture_paused_var,
             style="TCheckbutton",
         ).pack(fill="x", pady=(0, 6))
-
-        self.clipboard_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            body,
-            text=t("settings.watch_clipboard"),
-            variable=self.clipboard_var,
-            style="TCheckbutton",
-        ).pack(fill="x", pady=(0, 6))
-
-        self.ssl_verify_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            body,
-            text=t("settings.ssl_verify"),
-            variable=self.ssl_verify_var,
-            style="TCheckbutton",
-        ).pack(fill="x", pady=(0, 3))
-        tk.Label(
-            body,
-            text=t("settings.ssl_verify_hint"),
-            bg=CARD,
-            fg=MUTED,
-            font=font(8),
-            anchor="w",
-            justify="left",
-            wraplength=720,
-        ).pack(fill="x", padx=(24, 0), pady=(0, 6))
 
         self.subtitles_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
@@ -370,41 +576,6 @@ class SettingsPage(tk.Frame):
             font=font(10),
         )
         self.finish_combo.pack(side="right")
-
-        theme_row = self._row(body, t("settings.theme"), t("settings.theme_hint"))
-        self.theme_combo = ttk.Combobox(
-            theme_row,
-            state="readonly",
-            values=[t("settings.theme.dark"), t("settings.theme.light")],
-            width=12,
-            font=font(10),
-        )
-        self.theme_combo.pack(side="right")
-
-        language_row = self._row(body, t("language.label"), t("language.hint"))
-        self.language_combo = ttk.Combobox(
-            language_row,
-            state="readonly",
-            values=list(available_languages().values()),
-            width=12,
-            font=font(10),
-        )
-        self.language_combo.pack(side="right")
-
-        row = self._row(
-            body,
-            t("settings.cookies"),
-            t("settings.cookies_hint"),
-        )
-        cookie_opts = get_cookie_options()
-        self.cookies_combo = ttk.Combobox(
-            row,
-            state="readonly",
-            values=[label for label, _code in cookie_opts],
-            width=14,
-            font=font(10),
-        )
-        self.cookies_combo.pack(side="right", padx=(16, 0), ipady=2)
 
     def _build_maintenance_section(self, parent: tk.Misc) -> None:
         body = self._section(
@@ -514,10 +685,14 @@ class SettingsPage(tk.Frame):
         self._sync_auto_retry_controls()
         self.notify_var.set(bool(config.get("notify_captures", True)))
         self.notify_downloads_var.set(bool(config.get("notify_downloads", True)))
+        self.close_to_tray_var.set(bool(config.get("close_to_tray", False)))
         self.capture_paused_var.set(bool(config.get("capture_paused", False)))
         self.clipboard_var.set(bool(config.get("watch_clipboard", False)))
         self.subtitles_var.set(bool(config.get("download_subtitles", False)))
         self.ssl_verify_var.set(bool(config.get("ssl_verify", True)))
+        self.allow_local_network_var.set(bool(config.get("allow_local_network", False)))
+        self.organize_by_type_var.set(bool(config.get("organize_by_type", False)))
+        self.allow_silent_video_var.set(bool(config.get("allow_silent_video", False)))
         finish_action = str(config.get("shutdown_on_finish", "none") or "none")
         finish_map = {code: label for label, code in get_finish_options()}
         self.finish_combo.set(finish_map.get(finish_action, t("settings.finish_action.none")))
@@ -561,6 +736,25 @@ class SettingsPage(tk.Frame):
         if path:
             self.cookies_file_entry.delete(0, "end")
             self.cookies_file_entry.insert(0, path)
+
+    def copy_api_token(self) -> None:
+        token = self.api_token_entry.get().strip()
+        if not token:
+            self.app.toast(t("settings.err.api_token_empty"), "warning")
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(token)
+            self.update_idletasks()
+        except tk.TclError as exc:
+            self.app.toast(t("settings.err.api_token_copy", error=exc), "error")
+            return
+        self.app.toast(t("settings.api_token_copied"), "success")
+
+    def generate_new_api_token(self) -> None:
+        self.api_token_entry.delete(0, "end")
+        self.api_token_entry.insert(0, generate_api_token())
+        self.app.toast(t("settings.api_token_generated"), "success")
 
     def open_download_folder(self) -> None:
         folder = self.folder_entry.get().strip() or str(DEFAULT_DOWNLOAD_DIR)
@@ -615,7 +809,7 @@ class SettingsPage(tk.Frame):
             cookies_file_text = str(expanded)
 
         api_token_text = self.api_token_entry.get().strip()
-        if api_token_text and len(api_token_text) < 8:
+        if api_token_text and len(api_token_text) < API_TOKEN_MIN_LENGTH:
             self.app.toast(t("settings.err.api_token_short"), "error")
             return
 
@@ -672,14 +866,24 @@ class SettingsPage(tk.Frame):
                 "auto_retry_limit": auto_retry_limit,
                 "notify_captures": bool(self.notify_var.get()),
                 "notify_downloads": bool(self.notify_downloads_var.get()),
+                "close_to_tray": bool(self.close_to_tray_var.get()),
                 "capture_paused": bool(self.capture_paused_var.get()),
                 "watch_clipboard": bool(self.clipboard_var.get()),
                 "download_subtitles": bool(self.subtitles_var.get()),
                 "ssl_verify": bool(self.ssl_verify_var.get()),
+                "allow_local_network": bool(self.allow_local_network_var.get()),
+                "organize_by_type": bool(self.organize_by_type_var.get()),
+                "allow_silent_video": bool(self.allow_silent_video_var.get()),
                 "shutdown_on_finish": finish_action,
                 "theme": theme_val,
             }
         )
+        limiter = getattr(self.app.manager, "bandwidth_limiter", None)
+        if limiter is not None:
+            try:
+                limiter.total_kbps = max(0, int(speed_limit or 0))
+            except Exception:
+                pass
         self.save_status.configure(text=t("settings.saved"), fg=GREEN)
         self.after(3200, lambda: self.save_status.configure(text=""))
         self.app.pages["downloads"].sync_default_quality()

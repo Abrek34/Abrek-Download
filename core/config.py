@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
+import secrets
 import sys
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,7 @@ from .utils import atomic_write_json, load_json
 
 APP_NAME = "Abrek Download"
 APP_SLUG = "videoavci"
-VERSION = "1.12.6"
+VERSION = "1.18.1"
 
 if getattr(sys, "frozen", False):
     PROJECT_DIR = Path(sys._MEIPASS)
@@ -80,6 +81,7 @@ DEFAULT_DOWNLOAD_DIR = _xdg_download_dir() / "VideoAvci"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 QUEUE_FILE = DATA_DIR / "queue.json"
 CAPTURES_FILE = DATA_DIR / "captures.json"
+STATS_FILE = DATA_DIR / "stats.json"
 API_HOST = "127.0.0.1"
 API_PORT = 8765
 
@@ -99,6 +101,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "notify_captures": True,
     "notify_downloads": True,
     "notify_sound": True,
+    # Kapatma düğmesi pencereyi sistem tepsisine gizler; indirmeler sürer.
+    "close_to_tray": False,
     "capture_paused": False,
     "window_geometry": "",
     "theme": "dark",
@@ -106,14 +110,28 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "watch_clipboard": False,
     "download_subtitles": False,
     "verify_integrity": True,
+    # İlk açılışta gösterilen kısa tanıtım tamamlandı mı?
+    "onboarded": False,
+    # Ayarlar sayfasında gelişmiş bölüm açık mı?
+    "show_advanced_settings": False,
     # Kendi imzalı sertifika kullanan (genelde yerel/özel) CDN'ler için.
     # Varsayılan True (güvenli). Kapatmak yalnızca güvenilen kaynaklarda kullanılmalı.
     "ssl_verify": True,
     "subtitle_langs": "tr,en",
     "shutdown_on_finish": "none",  # none | shutdown | suspend
-    "api_token": "",  # Yerel köprüye erişim için isteğe bağlı eşleştirme tokeni
+    # Yerel köprü erişim anahtarı. Yeni kurulumlarda güvenli bir değer
+    # otomatik üretilir; eski/boş ayarlarda geriye uyumluluk için boş kalır.
+    "api_token": "",
+    # SSRF koruması: varsayılan olarak loopback/özel ağ adreslerine indirme
+    # engellenir. Bilinçli LAN/NAS indirmeleri için kullanıcı bunu açabilir.
+    "allow_local_network": False,
+    # İndirme tamamlanınca dosyaları türüne göre alt klasörlere taşı.
+    "organize_by_type": False,
+    # Ses akışı olmayan videoları da tamamlanmış say (ör. ekran kaydı).
+    "allow_silent_video": False,
 }
 
+API_TOKEN_MIN_LENGTH = 8
 QUALITIES = {"best", "2160", "1440", "1080", "720", "480", "audio"}
 COOKIE_BROWSERS = {"none", "brave", "firefox", "chrome", "chromium"}
 LANGUAGES = {"tr", "en"}
@@ -154,6 +172,11 @@ def _coerce_text(value: Any, default: str = "") -> str:
     return value.strip() if isinstance(value, str) else default
 
 
+def generate_api_token() -> str:
+    """Eklenti-yerel köprü eşleştirmesi için yüksek entropili token üretir."""
+    return secrets.token_urlsafe(24)
+
+
 def ensure_dirs() -> None:
     for directory in (CONFIG_DIR, DATA_DIR, STATE_DIR, LOG_DIR, PARTS_DIR):
         directory.mkdir(parents=True, exist_ok=True)
@@ -163,7 +186,17 @@ class Config:
     def __init__(self, path: Path = CONFIG_FILE):
         self.path = Path(path)
         self.data: dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
+        is_new_install = not self.path.exists()
         self.load()
+        if is_new_install and not self.data.get("api_token"):
+            # İlk kurulumda API token'ı güvenli varsayılanla üret. Eski ayar
+            # dosyalarındaki boş token geriye uyumluluk için korunur; kullanıcı
+            # Ayarlar'dan yeni anahtar üretebilir.
+            self.data["api_token"] = generate_api_token()
+            try:
+                self.save()
+            except OSError:
+                pass
 
     def _normalize(self) -> None:
         """Bozuk/eski JSON değerlerini güvenli tiplere dönüştürür."""
@@ -186,11 +219,17 @@ class Config:
             "notify_captures",
             "notify_downloads",
             "notify_sound",
+            "close_to_tray",
             "capture_paused",
             "watch_clipboard",
             "download_subtitles",
             "verify_integrity",
             "ssl_verify",
+            "onboarded",
+            "show_advanced_settings",
+            "allow_local_network",
+            "organize_by_type",
+            "allow_silent_video",
         ):
             self.data[key] = _coerce_bool(self.data.get(key), bool(DEFAULT_CONFIG[key]))
 
@@ -235,6 +274,15 @@ class Config:
 
     def save(self) -> None:
         atomic_write_json(self.path, self.data)
+
+    def ensure_api_token(self) -> str:
+        """Boşsa yeni bir API token'ı üretip ayarlara yazar."""
+        token = str(self.data.get("api_token") or "").strip()
+        if not token:
+            token = generate_api_token()
+            self.data["api_token"] = token
+            self.save()
+        return token
 
     def get(self, key: str, default=None):
         return self.data.get(key, default)

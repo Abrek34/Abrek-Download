@@ -12,7 +12,8 @@ from __future__ import annotations
 import re
 import struct
 from dataclasses import dataclass
-from xml.etree import ElementTree
+
+from .utils import parse_xml_safe
 
 
 @dataclass(frozen=True)
@@ -220,9 +221,8 @@ def probe_dash(text: str) -> MediaProbe | None:
     """DASH MPD manifestini inceler."""
     if not text or "<MPD" not in text[:4096]:
         return None
-    try:
-        root = ElementTree.fromstring(text)
-    except ElementTree.ParseError:
+    root = parse_xml_safe(text)
+    if root is None:
         return None
     if _local_name(root.tag) != "mpd":
         return None

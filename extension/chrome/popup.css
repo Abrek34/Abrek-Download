@@ -91,6 +91,9 @@ h1 {
 .status.online .dot { background: var(--green); }
 .status.offline { color: var(--red); border-color: #5a2931; }
 .status.offline .dot { background: var(--red); }
+.status.warn { color: var(--amber); border-color: #5a4a24; }
+.status.warn .dot { background: var(--amber); }
+#securityCard.needs-pairing { border-color: #6b5828; box-shadow: 0 0 0 1px #6b582855; }
 
 .page-card {
   margin: 12px 14px 8px;
@@ -128,6 +131,15 @@ h1 {
 .page-actions {
   display: flex;
   gap: 8px;
+}
+
+.primary-source {
+  color: var(--muted);
+  font-size: 10px;
+  margin-top: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 select {
@@ -217,6 +229,11 @@ main::-webkit-scrollbar-track { background: transparent; }
   margin-bottom: 7px;
 }
 
+.item.recommended {
+  border-color: #3c5f9c;
+  box-shadow: inset 0 0 0 1px #4f8cff22;
+}
+
 .item-top {
   display: flex;
   align-items: center;
@@ -285,6 +302,7 @@ main::-webkit-scrollbar-track { background: transparent; }
 
 .item-actions .copy {
   margin-left: auto;
+  font-size: 10px;
 }
 
 .empty {

@@ -7,7 +7,7 @@ const API = 'http://127.0.0.1:8765';
 const state = {
   tab: null,
   record: { pageUrl: '', pageTitle: '', items: [] },
-  settings: { autoSend: true, quality: 'best', requireToken: false, apiToken: '' },
+  settings: { autoSend: true, quality: 'best', apiToken: '' },
   online: false,
   busy: false,
 };
@@ -49,7 +49,11 @@ async function fetchJson(url, options = {}) {
       cache: 'no-store',
       credentials: 'omit',
     });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) {
+      const error = new Error(`HTTP ${response.status}`);
+      error.status = response.status;
+      throw error;
+    }
     return await response.json();
   } finally {
     clearTimeout(timer);
@@ -102,10 +106,86 @@ function kindLabel(kind) {
   return { hls: 'HLS', dash: 'DASH', page: 'SAYFA', direct: 'MEDYA' }[kind] || 'MEDYA';
 }
 
+function pathnameOf(url) {
+  try {
+    return new URL(url).pathname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function isMasterPlaylist(url) {
+  return /(?:^|[\/_.-])master(?:[\/_.-]|$)/.test(pathnameOf(url));
+}
+
+function isJunkCapturedUrl(url) {
+  if (!isHttp(url)) return true;
+  const pathname = pathnameOf(url);
+  if (/(?:^|[\/_.-])(?:sublist|subtitles?|captions?|vtt|srt|ass|ssa)(?:[\/_.-]|$)/i.test(pathname)) return true;
+  if (/\/embed(?:\/|$)/i.test(pathname) &&
+      !/\.(mp4|webm|mkv|mov|m4v|avi|flv|ogv|mp3|m4a|aac|ogg|opus|wav|flac|m3u8|mpd)$/i.test(pathname)) return true;
+  return false;
+}
+
+function itemRank(item) {
+  const kind = String((item && item.kind) || 'direct');
+  const url = String((item && item.url) || '');
+  if (kind === 'page') return 90;
+  if (kind === 'hls') {
+    if (isMasterPlaylist(url)) return 0;
+    if (/\.m3u8(?:$|[?#])/i.test(url)) return 2;
+    return 3;
+  }
+  if (kind === 'direct') {
+    if (/\.(mp4|webm|mkv|mov|m4v)(?:$|[?#])/i.test(url)) return 1;
+    if (/\.(mp3|m4a|aac|ogg|opus|wav|flac)(?:$|[?#])/i.test(url)) return 6;
+    return 4;
+  }
+  if (kind === 'dash') return 5;
+  return 7;
+}
+
+function rankedItems(items) {
+  const all = (Array.isArray(items) ? items.filter(Boolean) : [])
+    .filter((item) => !isJunkCapturedUrl(item.url));
+  const media = all.filter((item) => item.kind !== 'page');
+  const list = media.length ? media : all;
+  return list.slice().sort((a, b) => itemRank(a) - itemRank(b));
+}
+
+function primaryItem() {
+  return rankedItems(state.record.items)[0] || null;
+}
+
+function itemLabel(item) {
+  if (!item) return 'MEDYA';
+  if (isMasterPlaylist(item.url)) return 'ANA VİDEO';
+  if (item.kind === 'page') return 'SAYFA';
+  return item.label || kindLabel(item.kind);
+}
+
 function setStatus(mode, text) {
   const status = el('status');
   status.className = `status ${mode}`;
   el('statusText').textContent = text;
+}
+
+function setPairingAttention(active) {
+  const card = el('securityCard');
+  if (card) card.classList.toggle('needs-pairing', !!active);
+}
+
+function reportApiError(error, fallbackMessage) {
+  if (error && error.status === 403) {
+    setStatus('warn', 'Eşleştirme gerekli');
+    setPairingAttention(true);
+    if (el('apiToken')) el('apiToken').focus();
+    toast('Eşleştirme gerekli: Ayarlar’daki erişim anahtarını eklentiye yapıştırıp tekrar deneyin.', true);
+    return;
+  }
+  state.online = false;
+  setStatus('offline', 'Uygulama kapalı');
+  toast(fallbackMessage, true);
 }
 
 function toast(message, error = false) {
@@ -121,7 +201,6 @@ function toast(message, error = false) {
 function updateButtons() {
   const restricted = !state.tab || !isHttp(state.tab.url);
   el('downloadPage').disabled = !state.online || restricted || state.busy;
-  el('sendAll').disabled = !state.online || state.busy || state.record.items.length === 0;
   el('clear').disabled = state.busy || state.record.items.length === 0;
   document.querySelectorAll('.item-actions button[data-action="download"], .item-actions button[data-action="send"]').forEach((button) => {
     button.disabled = !state.online || state.busy;
@@ -158,9 +237,16 @@ async function checkHealth() {
   try {
     const health = await fetchJson(`${API}/api/health`);
     state.online = true;
-    setStatus('online', `Bağlı · v${health.version || ''}`.trim());
+    const needsPairing = !!(health.token_required && health.token_ok === false);
+    setPairingAttention(needsPairing);
+    if (needsPairing) {
+      setStatus('warn', state.settings.apiToken ? 'Anahtar geçersiz' : 'Eşleştirme gerekli');
+    } else {
+      setStatus('online', `Bağlı · v${health.version || ''}`.trim());
+    }
   } catch {
     state.online = false;
+    setPairingAttention(false);
     setStatus('offline', 'Uygulama kapalı');
   }
   updateButtons();
@@ -195,15 +281,15 @@ async function copyText(text) {
   }
 }
 
-function renderItem(item) {
+function renderItem(item, recommended = false) {
   const article = document.createElement('article');
-  article.className = 'item';
+  article.className = `item${recommended ? ' recommended' : ''}`;
 
   const top = document.createElement('div');
   top.className = 'item-top';
   const kind = document.createElement('span');
   kind.className = `kind ${item.kind || 'direct'}`;
-  kind.textContent = item.label || kindLabel(item.kind);
+  kind.textContent = itemLabel(item);
   const size = document.createElement('span');
   size.className = 'size';
   size.textContent = formatSize(item.size);
@@ -224,10 +310,9 @@ function renderItem(item) {
 
   const actions = document.createElement('div');
   actions.className = 'item-actions';
-  const download = createButton('İndir', 'download', 'download', () => downloadItem(item));
-  const send = createButton('Gönder', 'secondary', 'send', () => sendItem(item));
-  const copy = createButton('Kopyala', 'link copy', '', () => copyText(item.url));
-  actions.append(download, send, copy);
+  const download = createButton(recommended ? 'Videoyu indir' : 'İndir', 'download', 'download', () => downloadItem(item));
+  const copy = createButton('Bağlantıyı kopyala', 'link copy', '', () => copyText(item.url));
+  actions.append(download, copy);
 
   article.append(top, title, meta, actions);
   return article;
@@ -238,17 +323,28 @@ function render() {
   const pageTitle = state.record.pageTitle || (tab && tab.title) || 'Başlıksız sayfa';
   el('pageTitle').textContent = pageTitle;
   el('pageUrl').textContent = (tab && tab.url) || state.record.pageUrl || '';
-  el('count').textContent = String(state.record.items.length);
+  const items = rankedItems(state.record.items);
+  el('count').textContent = String(items.length);
 
   const list = el('list');
   list.textContent = '';
-  for (const item of state.record.items) {
-    list.appendChild(renderItem(item));
+  items.forEach((item, index) => {
+    list.appendChild(renderItem(item, index === 0));
+  });
+
+  const best = items[0] || null;
+  const source = el('primarySource');
+  if (source) {
+    if (best && best.kind !== 'page') {
+      source.textContent = `Video kaynağı: ${itemLabel(best)} · ${fileName(best.url) || hostname(best.url) || 'medya'}`;
+    } else {
+      source.textContent = 'Video kaynağı: sayfa taranacak';
+    }
   }
 
   const empty = el('empty');
-  empty.classList.toggle('hidden', state.record.items.length > 0);
-  if (state.record.items.length === 0) {
+  empty.classList.toggle('hidden', items.length > 0);
+  if (items.length === 0) {
     const text = empty.querySelector('p');
     const sub = empty.querySelector('span');
     if (tab && !isHttp(tab.url)) {
@@ -262,7 +358,6 @@ function render() {
 
   el('quality').value = state.settings.quality || 'best';
   el('autoSend').checked = state.settings.autoSend !== false;
-  if (el('requireToken')) el('requireToken').checked = state.settings.requireToken === true;
   if (el('apiToken')) el('apiToken').value = state.settings.apiToken || '';
   updateButtons();
 }
@@ -279,18 +374,30 @@ async function downloadPage() {
   state.busy = true;
   updateButtons();
   try {
-    const result = await postJson('/api/download', {
-      url: state.tab.url,
-      page_url: state.tab.url,
-      title: state.tab.title || '',
-      kind: 'page',
-      quality: state.settings.quality || 'best',
-    });
-    toast(result.duplicate ? 'Bu sayfa zaten kuyrukta.' : 'İndirme kuyruğuna eklendi.');
-  } catch {
-    state.online = false;
-    setStatus('offline', 'Uygulama kapalı');
-    toast('Abrek Download’ya ulaşılamadı. Uygulama açık mı?', true);
+    const best = primaryItem();
+    let result;
+    if (best && best.kind !== 'page') {
+      result = await postJson('/api/download', {
+        url: best.url,
+        page_url: best.pageUrl || state.tab.url,
+        title: best.title || best.pageTitle || state.tab.title || '',
+        kind: best.kind || 'direct',
+        referer: best.referer || best.pageUrl || state.tab.url,
+        quality: state.settings.quality || 'best',
+      });
+      if (!result.duplicate) await markSent(best.url);
+    } else {
+      result = await postJson('/api/download', {
+        url: state.tab.url,
+        page_url: state.tab.url,
+        title: state.tab.title || '',
+        kind: 'page',
+        quality: state.settings.quality || 'best',
+      });
+    }
+    toast(result.duplicate ? 'Bu video zaten kuyrukta.' : 'İndirme kuyruğuna eklendi.');
+  } catch (error) {
+    reportApiError(error, 'Abrek Download’ya ulaşılamadı. Uygulama açık mı?');
   } finally {
     state.busy = false;
     updateButtons();
@@ -315,41 +422,8 @@ async function downloadItem(item) {
     });
     await markSent(item.url);
     toast(result.duplicate ? 'Bu video zaten kuyrukta.' : 'İndirme kuyruğuna eklendi.');
-  } catch {
-    state.online = false;
-    setStatus('offline', 'Uygulama kapalı');
-    toast('Abrek Download’ya ulaşılamadı. Uygulama açık mı?', true);
-  } finally {
-    state.busy = false;
-    updateButtons();
-  }
-}
-
-async function sendItem(item) {
-  if (!state.online) {
-    toast('Önce Abrek Download uygulamasını açın.', true);
-    return;
-  }
-  state.busy = true;
-  updateButtons();
-  try {
-    await postJson('/api/captures', {
-      url: item.url,
-      page_url: item.pageUrl || '',
-      page_title: item.pageTitle || '',
-      title: item.title || item.pageTitle || '',
-      content_type: item.contentType || '',
-      size: Number(item.size) || 0,
-      kind: item.kind || 'direct',
-      referer: item.referer || item.pageUrl || '',
-      tab_id: state.tab ? state.tab.id : -1,
-    });
-    await markSent(item.url);
-    toast('Video uygulamaya gönderildi.');
-  } catch {
-    state.online = false;
-    setStatus('offline', 'Uygulama kapalı');
-    toast('Abrek Download’ya ulaşılamadı. Uygulama açık mı?', true);
+  } catch (error) {
+    reportApiError(error, 'Abrek Download’ya ulaşılamadı. Uygulama açık mı?');
   } finally {
     state.busy = false;
     updateButtons();
@@ -368,6 +442,7 @@ async function sendAll() {
   state.busy = true;
   updateButtons();
   let sent = 0;
+  let lastError = null;
   for (const item of state.record.items) {
     try {
       await postJson('/api/captures', {
@@ -383,8 +458,9 @@ async function sendAll() {
       });
       item.sent = true;
       sent += 1;
-    } catch {
-      state.online = false;
+    } catch (error) {
+      lastError = error;
+      if (!(error && error.status === 403)) state.online = false;
       break;
     }
   }
@@ -393,6 +469,8 @@ async function sendAll() {
   render();
   if (sent) {
     toast(`${sent} video uygulamaya gönderildi.`);
+  } else if (lastError && lastError.status === 403) {
+    reportApiError(lastError, 'Abrek Download’ya ulaşılamadı. Uygulama açık mı?');
   } else {
     setStatus('offline', 'Uygulama kapalı');
     toast('Abrek Download’ya ulaşılamadı. Uygulama açık mı?', true);
@@ -424,7 +502,7 @@ async function init() {
 
   const key = `tab:${state.tab.id}`;
   const data = await call(ext.storage.local.get.bind(ext.storage.local), ['settings', key]);
-  state.settings = Object.assign({ autoSend: true, quality: 'best', requireToken: false, apiToken: '' }, data.settings || {});
+  state.settings = Object.assign({ autoSend: true, quality: 'best', apiToken: '' }, data.settings || {});
   const stored = data[key];
   state.record = stored && typeof stored === 'object'
     ? {
@@ -446,13 +524,12 @@ async function init() {
 }
 
 el('downloadPage').addEventListener('click', downloadPage);
-el('sendAll').addEventListener('click', sendAll);
 el('clear').addEventListener('click', clearList);
 
 el('quality').addEventListener('change', async (event) => {
   state.settings.quality = event.target.value;
   await saveSettings();
-  const labels = { best: 'En iyi kalite', '2160': '2160p', '1440': '1440p', '1080': '1080p', '720': '720p', '480': '480p', audio: 'Ses (MP3)' };
+  const labels = { best: 'En iyi kalite (video + ses)', '2160': '2160p', '1440': '1440p', '1080': '1080p', '720': '720p', '480': '480p', audio: 'Sadece ses (MP3)' };
   toast(`Kalite: ${labels[state.settings.quality] || state.settings.quality}`);
 });
 
@@ -467,14 +544,10 @@ el('autoSend').addEventListener('change', async (event) => {
   }
 });
 
-el('requireToken').addEventListener('change', async (event) => {
-  state.settings.requireToken = event.target.checked;
-  await saveSettings();
-});
-
 el('apiToken').addEventListener('change', async (event) => {
   state.settings.apiToken = event.target.value.trim();
   await saveSettings();
+  checkHealth();
 });
 
 ext.storage.onChanged.addListener((changes, area) => {
@@ -492,7 +565,7 @@ ext.storage.onChanged.addListener((changes, area) => {
     render();
   }
   if (changes.settings) {
-    state.settings = Object.assign({ autoSend: true, quality: 'best', requireToken: false, apiToken: '' }, changes.settings.newValue || {});
+    state.settings = Object.assign({ autoSend: true, quality: 'best', apiToken: '' }, changes.settings.newValue || {});
     render();
   }
 });

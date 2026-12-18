@@ -6,7 +6,7 @@ import threading
 import tkinter as tk
 from tkinter import messagebox
 
-from .theme import BG, BORDER, CARD, MUTED, TEXT, font, make_button
+from .theme import BG, MUTED, TEXT, font, make_button
 from core.i18n import t
 from .widgets import CaptureCard, EmptyState, ScrollFrame
 
@@ -74,6 +74,15 @@ class CapturesPage(tk.Frame):
         self.scroll = ScrollFrame(self)
         self.scroll.pack(fill="both", expand=True, pady=(14, 0))
 
+        self.hint_label = tk.Label(
+            self,
+            text=t("captures.hint"),
+            bg=BG,
+            fg=MUTED,
+            font=font(9),
+            anchor="w",
+        )
+
         self.empty = EmptyState(
             self.scroll.inner,
             "◎",
@@ -81,6 +90,11 @@ class CapturesPage(tk.Frame):
             t("captures.empty_message"),
             t("captures.empty_action"),
             lambda: self.app.show_page("extension"),
+            steps=[
+                (t("captures.empty_step1_title"), t("captures.empty_step1_desc")),
+                (t("captures.empty_step2_title"), t("captures.empty_step2_desc")),
+                (t("captures.empty_step3_title"), t("captures.empty_step3_desc")),
+            ],
         )
         self.empty.pack(fill="x")
 
@@ -156,9 +170,13 @@ class CapturesPage(tk.Frame):
         if not captures:
             self.clear_button.configure(fg=MUTED, cursor="arrow")
             self.download_all_button.configure(cursor="arrow")
+            if self.hint_label.winfo_manager():
+                self.hint_label.pack_forget()
         else:
             self.clear_button.configure(fg=MUTED, cursor="hand2")
             self.download_all_button.configure(cursor="hand2")
+            if not self.hint_label.winfo_manager():
+                self.hint_label.pack(fill="x", pady=(8, 0), before=self.scroll)
 
         signature = tuple(
             (

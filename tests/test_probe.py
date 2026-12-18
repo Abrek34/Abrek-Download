@@ -9,7 +9,6 @@ import unittest
 os.environ["ABREK_LANG"] = "tr"
 
 from core.probe import (
-    MediaProbe,
     hls_first_segment,
     probe_bytes,
     probe_dash,
@@ -96,6 +95,19 @@ class DashProbeTests(unittest.TestCase):
 """
         probe = probe_dash(text)
         self.assertTrue(probe.drm)
+
+    def test_dtd_and_entity_declarations_are_rejected(self):
+        payloads = (
+            '<?xml version="1.0"?><!DOCTYPE MPD [<!ENTITY lol "lol">]>'
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period/></MPD>',
+            '<!DOCTYPE MPD SYSTEM "http://evil.test/manifest.dtd">'
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period/></MPD>',
+            '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011">'
+            '<!ENTITY xxe SYSTEM "file:///etc/passwd"><Period/></MPD>',
+        )
+        for payload in payloads:
+            with self.subTest(payload=payload[:40]):
+                self.assertIsNone(probe_dash(payload))
 
 
 class Mp4ProbeTests(unittest.TestCase):

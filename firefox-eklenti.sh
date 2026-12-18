@@ -78,7 +78,8 @@ PY
 printf '%s\n' "$PACKAGE_REPORT" | head -n 1
 
 is_signed=0
-if printf '%s\n' "$PACKAGE_REPORT" | tail -n 1 | grep -qx "SIGNED"; then
+last_report_line="$(printf '%s\n' "$PACKAGE_REPORT" | tail -n 1)"
+if [ "$last_report_line" = "SIGNED" ]; then
     is_signed=1
 fi
 

@@ -130,6 +130,11 @@
       .va-dl-menu button { display:block; width:100%; text-align:left; background:transparent; color:#edf1f8; border:none; padding:6px 8px; cursor:pointer; border-radius:4px; }
       .va-dl-menu button:hover { background:#1f2737; }
       .va-dl-menu .va-empty { padding:6px 8px; color:#77829a; }
+      .va-dl-menu select { flex:1 1 auto; min-width:0; background:#20293a; color:#edf1f8; border:1px solid #2c3648; border-radius:4px; padding:5px 6px; font:inherit; font-size:11px; }
+      .va-dl-menu button.va-primary { display:inline-block; width:auto; text-align:center; background:linear-gradient(135deg,#4f8cff,#8b5cf6); color:#fff; font-weight:700; padding:6px 10px; border-radius:5px; }
+      .va-dl-menu button.va-primary:hover { background:linear-gradient(135deg,#5e97ff,#9a70f8); }
+      .va-dl-menu button.va-mini { display:inline-block; width:auto; background:#20293a; border:1px solid #2c3648; padding:3px 8px; font-size:10px; }
+      .va-dl-menu button.va-mini:hover { background:#2a3550; }
     `;
     (document.head || document.documentElement).appendChild(style);
   }
@@ -137,6 +142,68 @@
   function removeMenu() {
     const m = document.getElementById(MENU_ID);
     if (m) m.remove();
+  }
+
+  function pathnameOf(url) {
+    try {
+      return new URL(url).pathname.toLowerCase();
+    } catch {
+      return '';
+    }
+  }
+
+  function isMasterPlaylist(url) {
+    return /(?:^|[\/_.-])master(?:[\/_.-]|$)/.test(pathnameOf(url));
+  }
+
+  function isJunkCapturedUrl(url) {
+    if (!/^https?:/i.test(String(url || ''))) return true;
+    const pathname = pathnameOf(url);
+    if (/(?:^|[\/_.-])(?:sublist|subtitles?|captions?|vtt|srt|ass|ssa)(?:[\/_.-]|$)/i.test(pathname)) return true;
+    if (/\/embed(?:\/|$)/i.test(pathname) &&
+        !/\.(mp4|webm|mkv|mov|m4v|avi|flv|ogv|mp3|m4a|aac|ogg|opus|wav|flac|m3u8|mpd)$/i.test(pathname)) return true;
+    return false;
+  }
+
+  function itemRank(item) {
+    const kind = String((item && item.kind) || 'direct');
+    const url = String((item && item.url) || '');
+    if (kind === 'page') return 90;
+    if (kind === 'hls') {
+      if (isMasterPlaylist(url)) return 0;
+      if (/\.m3u8(?:$|[?#])/i.test(url)) return 2;
+      return 3;
+    }
+    if (kind === 'direct') {
+      if (/\.(mp4|webm|mkv|mov|m4v)(?:$|[?#])/i.test(url)) return 1;
+      if (/\.(mp3|m4a|aac|ogg|opus|wav|flac)(?:$|[?#])/i.test(url)) return 6;
+      return 4;
+    }
+    if (kind === 'dash') return 5;
+    return 7;
+  }
+
+  function rankedItems(items) {
+    const all = (Array.isArray(items) ? items.filter(Boolean) : [])
+      .filter((item) => !isJunkCapturedUrl(item.url));
+    const media = all.filter((item) => item.kind !== 'page');
+    const list = media.length ? media : all;
+    return list.slice().sort((a, b) => itemRank(a) - itemRank(b));
+  }
+
+  function fileNameFromUrl(url) {
+    try {
+      return decodeURIComponent(new URL(url).pathname.split('/').filter(Boolean).pop() || '');
+    } catch {
+      return '';
+    }
+  }
+
+  function itemLabel(item) {
+    if (!item) return 'MEDYA';
+    if (isMasterPlaylist(item.url)) return 'ANA VİDEO';
+    if (item.kind === 'page') return 'SAYFA';
+    return item.label || 'MEDYA';
   }
 
   function showMenu(anchor) {
@@ -156,18 +223,14 @@
 
     const render = (resp) => {
       menu.innerHTML = '';
-      let items = (resp && Array.isArray(resp.items)) ? resp.items : [];
-      // Medya bağlantılarını (HLS/direct) sayfa bağlantısının önüne koy.
-      items.sort((a, b) => {
-        const rank = (x) => (['direct', 'hls', 'dash'].includes(String(x.kind || '')) ? 0 : 1);
-        return rank(a) - rank(b);
-      });
+      let items = rankedItems(resp && resp.items);
       if (!items.length) {
         if (location.href.includes('youtube.com') || location.href.includes('youtu.be')) {
           const cleanTitle = document.title.replace(/\s*-\s*YouTube\s*$/i, '').trim();
           items = [{
             url: location.href,
             label: 'YOUTUBE',
+            kind: 'page',
             title: cleanTitle || 'YouTube Video',
           }];
         }
@@ -218,52 +281,82 @@
         menu.appendChild(empty);
         return;
       }
-      for (const item of items) {
-        const row = document.createElement('div');
-        row.style.padding = '6px 4px';
-        row.style.borderBottom = '1px solid #242c3b';
 
-        const title = document.createElement('div');
-        title.style.fontWeight = 'bold';
-        title.style.marginBottom = '4px';
-        title.style.fontSize = '11px';
-        title.style.color = '#c7d2fe';
-        title.textContent = (item.label || 'MEDYA') + ' · ' + (item.title || 'Video').slice(0, 40);
-        row.appendChild(title);
+      const first = items[0];
+      const heading = document.createElement('div');
+      heading.style.cssText = 'padding:2px 4px 6px;font-weight:700;font-size:11px;color:#c7d2fe;';
+      heading.textContent = 'Video indir';
+      menu.appendChild(heading);
 
-        const actions = document.createElement('div');
-        actions.style.display = 'flex';
-        actions.style.flexWrap = 'wrap';
-        actions.style.gap = '4px';
+      const controls = document.createElement('div');
+      controls.style.cssText = 'display:flex;gap:6px;align-items:center;padding:0 4px 7px;';
 
-        const qOptions = [
-          { label: '⚡ En İyi', q: 'best' },
-          { label: '2160p', q: '2160' },
-          { label: '1440p', q: '1440' },
-          { label: '1080p', q: '1080' },
-          { label: '720p', q: '720' },
-          { label: '480p', q: '480' },
-          { label: '🎵 MP3', q: 'audio' }
-        ];
+      const select = document.createElement('select');
+      const qualityOptions = [
+        ['best', 'En iyi (video + ses)'],
+        ['2160', '2160p'],
+        ['1440', '1440p'],
+        ['1080', '1080p'],
+        ['720', '720p'],
+        ['480', '480p'],
+        ['audio', 'Sadece ses (MP3)'],
+      ];
+      for (const [value, label] of qualityOptions) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        select.appendChild(option);
+      }
+      select.value = 'best';
 
-        for (const opt of qOptions) {
-          const btn = document.createElement('button');
-          btn.textContent = opt.label;
-          btn.style.flex = '1 1 28%';
-          btn.style.minWidth = '54px';
-          btn.style.padding = '4px 6px';
-          btn.style.textAlign = 'center';
-          btn.style.fontSize = '10px';
-          btn.style.background = '#20293a';
-          btn.style.borderRadius = '4px';
-          btn.addEventListener('click', () => {
+      const primaryButton = document.createElement('button');
+      primaryButton.type = 'button';
+      primaryButton.className = 'va-primary';
+      primaryButton.textContent = 'Videoyu indir';
+      primaryButton.addEventListener('click', () => {
+        const quality = select.value;
+        removeMenu();
+        request({ type: 'download-url', url: first.url, quality, kind: first.kind || 'direct' }).catch(() => {});
+      });
+      controls.append(select, primaryButton);
+      menu.appendChild(controls);
+
+      const primaryInfo = document.createElement('div');
+      primaryInfo.className = 'va-empty';
+      primaryInfo.style.padding = '0 4px 4px';
+      primaryInfo.style.overflow = 'hidden';
+      primaryInfo.style.textOverflow = 'ellipsis';
+      primaryInfo.style.whiteSpace = 'nowrap';
+      primaryInfo.textContent = `${itemLabel(first)} · ${(first.title || fileNameFromUrl(first.url) || 'Video').slice(0, 42)}`;
+      menu.appendChild(primaryInfo);
+
+      if (items.length > 1) {
+        const more = document.createElement('div');
+        more.style.cssText = 'border-top:1px solid #242c3b;padding-top:5px;margin-top:2px;';
+        const moreLabel = document.createElement('div');
+        moreLabel.className = 'va-empty';
+        moreLabel.style.padding = '0 4px 3px';
+        moreLabel.textContent = 'Diğer bağlantılar';
+        more.appendChild(moreLabel);
+        for (const item of items.slice(1)) {
+          const row = document.createElement('div');
+          row.style.cssText = 'display:flex;align-items:center;gap:6px;padding:2px 4px;';
+          const name = document.createElement('div');
+          name.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px;color:#aab4c8;';
+          name.textContent = `${itemLabel(item)} · ${(item.title || fileNameFromUrl(item.url) || 'Video').slice(0, 36)}`;
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'va-mini';
+          button.textContent = 'İndir';
+          button.addEventListener('click', () => {
+            const quality = select.value;
             removeMenu();
-            request({ type: 'download-url', url: item.url, quality: opt.q }).catch(() => {});
+            request({ type: 'download-url', url: item.url, quality, kind: item.kind || 'direct' }).catch(() => {});
           });
-          actions.appendChild(btn);
+          row.append(name, button);
+          more.appendChild(row);
         }
-        row.appendChild(actions);
-        menu.appendChild(row);
+        menu.appendChild(more);
       }
     };
     request({ type: 'get-media' }).then(render).catch(() => render(null));

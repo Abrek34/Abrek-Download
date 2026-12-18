@@ -16,6 +16,9 @@ ALL_STATUSES = ACTIVE_STATUSES | FINISHED_STATUSES | {"queued", "paused"}
 TASK_KINDS = {"auto", "page", "direct", "hls", "dash"}
 CAPTURE_KINDS = {"direct", "hls", "dash", "page"}
 MEDIA_KINDS = {"", "audio", "video", "av", "manifest"}
+PRIORITY_VALUES = {"low", "normal", "high"}
+PRIORITY_RANK = {"low": 0, "normal": 1, "high": 2}
+PRIORITY_LABELS = {"low": "Düşük", "normal": "Normal", "high": "Yüksek"}
 
 
 def _as_text(value: Any, default: str = "") -> str:
@@ -140,6 +143,7 @@ class DownloadTask:
     detail: str = ""
     retry_count: int = 0
     available_at: float = 0.0
+    priority: str = "normal"  # low | normal | high
 
     def display_title(self) -> str:
         if self.title:
@@ -204,7 +208,17 @@ class DownloadTask:
         task.detail = _as_text(task.detail)
         task.retry_count = max(0, _as_int(task.retry_count, 0))
         task.available_at = max(0.0, _as_float(task.available_at, 0.0))
+        task.priority = _as_text(task.priority, "normal").strip().lower()
+        if task.priority not in PRIORITY_VALUES:
+            task.priority = "normal"
         return task
+
+    def priority_label(self) -> str:
+        key = f"task.priority.{self.priority}"
+        translated = t(key)
+        if translated != key:
+            return translated
+        return PRIORITY_LABELS.get(self.priority, self.priority)
 
     def snapshot(self) -> dict[str, Any]:
         data = self.to_dict()
@@ -212,6 +226,7 @@ class DownloadTask:
         data["host"] = self.host()
         data["status_label"] = self.status_label()
         data["quality_label"] = quality_label(self.quality)
+        data["priority_label"] = self.priority_label()
         return data
 
 

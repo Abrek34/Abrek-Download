@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import shutil
 import threading
@@ -28,6 +29,7 @@ from .errors import (
     error_from_request,
 )
 from .i18n import t
+from .netguard import BlockedUrlError, open_safe, validate_url
 from .utils import (
     USER_AGENT,
     cookies_file_path,
@@ -37,6 +39,7 @@ from .utils import (
     is_transient_error,
     load_json,
     parse_retry_after,
+    redact_url,
     requests_proxies,
     sanitize_filename,
     unique_path,
@@ -77,6 +80,23 @@ def plan_segments(total: int, count: int) -> list[dict]:
     return segments
 
 
+def _response_headers(response) -> dict:
+    """Yanıt başlıklarını güvenle döner; eksik alanlarda boş sözlük verir."""
+    headers = getattr(response, "headers", None)
+    return headers if callable(getattr(headers, "get", None)) else {}
+
+
+def _response_status(response) -> int:
+    try:
+        return int(getattr(response, "status_code", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _response_url(response, fallback: str) -> str:
+    return str(getattr(response, "url", "") or fallback)
+
+
 class RateLimiter:
     def __init__(self, kbps: int):
         self.rate = max(0, int(kbps)) * 1024
@@ -100,6 +120,106 @@ class RateLimiter:
             time.sleep(min(0.1, remaining))
 
 
+class SharedRateLimiter:
+    """Birden çok indirme arasında toplam hız limitini adil paylaştırır.
+
+    Her indirme aynı limiti ayrı ayrı uygularsa toplam bant genişliği
+    ``limit × eşzamanlı indirme`` olur. Bu sınıf aktif indirme sayısına göre
+    limiti böler; böylece bir görev diğerlerinin bant genişliğini tüketmez.
+    """
+
+    def __init__(self, total_kbps: int = 0):
+        self._lock = threading.Lock()
+        self.total_kbps = max(0, int(total_kbps or 0))
+        self.active = 0
+        self.next_time = time.monotonic()
+
+    def attach(self, total_kbps: int | None = None) -> None:
+        with self._lock:
+            if total_kbps is not None:
+                self.total_kbps = max(0, int(total_kbps or 0))
+            self.active += 1
+            self.next_time = max(self.next_time, time.monotonic())
+
+    def detach(self) -> None:
+        with self._lock:
+            self.active = max(0, self.active - 1)
+
+    def consume(self, amount: int, should_stop: Callable[[], bool]) -> None:
+        if amount <= 0:
+            return
+        with self._lock:
+            limit = self.total_kbps
+            if not limit:
+                return
+            rate = (limit * 1024.0) / max(1, self.active)
+            now = time.monotonic()
+            self.next_time = max(self.next_time, now) + amount / rate
+            wait = self.next_time - now
+        end = time.monotonic() + wait
+        while True:
+            if should_stop():
+                return
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(0.1, remaining))
+
+
+def adaptive_connection_count(
+    total: int,
+    configured: int,
+    *,
+    latency_s: float = 0.0,
+    speed_bps: float = 0.0,
+) -> int:
+    """Dosya boyutu, sunucu gecikmesi ve gözlenen hıza göre bağlantı sayısı.
+
+    - Küçük dosyalarda (< 1 MiB) gereksiz parçalama yapılmaz.
+    - Her ek bağlantı için yaklaşık 1 MiB dosya gerekir; kullanıcı üst sınırı
+      ve 16 bağlantı güvenlik tavanı aşılmaz.
+    - Yüksek gecikmeli (>= 0.5 sn) bağlantılarda tek akış yavaş kalacağından
+      boyut yeterliyse üst sınıra kadar paralellik artırılır.
+    - Düşük gecikmede ölçülen hız çok düşükse (sunucu kısıtlıyor olabilir)
+      bağlantı sayısı yarıya indirilir.
+    """
+    total = max(0, int(total or 0))
+    configured = max(1, min(16, int(configured or 1)))
+    if total < 1024 * 1024:
+        return 1
+    by_size = max(1, total // (1024 * 1024))
+    count = max(1, min(configured, by_size, 16))
+    try:
+        latency = max(0.0, float(latency_s or 0.0))
+        speed = max(0.0, float(speed_bps or 0.0))
+    except (TypeError, ValueError):
+        latency, speed = 0.0, 0.0
+    if latency >= 0.5 and total >= 4 * 1024 * 1024:
+        count = min(configured, max(count, min(configured, count * 2)))
+    elif speed > 0 and speed < 256 * 1024 and latency < 0.2 and count > 1:
+        count = max(1, count // 2)
+    return max(1, min(16, count))
+
+
+def retry_wait_seconds(
+    attempt: int,
+    *,
+    retry_after: float = 0.0,
+    cap: float = 60.0,
+    rng: Callable[[float, float], float] | None = None,
+) -> float:
+    """Üstel geri çekilme + jitter; sunucunun Retry-After değerine saygılı."""
+    uniform = rng or random.uniform
+    exponent = min(6, max(0, int(attempt or 0)))
+    base = min(float(cap), float(2 ** exponent))
+    jittered = base * uniform(0.85, 1.15)
+    try:
+        server_wait = max(0.0, float(retry_after or 0.0))
+    except (TypeError, ValueError):
+        server_wait = 0.0
+    return min(float(cap), max(server_wait, jittered))
+
+
 class DirectDownloader:
     """Sunucunun desteklediği ölçüde Range istekleriyle parçalı indirir."""
 
@@ -111,6 +231,7 @@ class DirectDownloader:
         status_cb: StatusCallback,
         title_cb: TitleCallback,
         log_cb: LogCallback | None = None,
+        shared_limiter: SharedRateLimiter | None = None,
     ):
         self.task = task
         self.config = config
@@ -124,6 +245,11 @@ class DirectDownloader:
         self.pause_event = threading.Event()
         self.cancel_event = threading.Event()
         self.range_failed = threading.Event()
+        self.shared_limiter = shared_limiter
+        self._limiter_attached = False
+        self._throttle_lock = threading.Lock()
+        self._throttle_until = 0.0
+        self.probe_latency = 0.0
 
         self.part_dir = PARTS_DIR / task.id
         self.meta_path = self.part_dir / "meta.json"
@@ -171,6 +297,70 @@ class DirectDownloader:
                 pass
         return session
 
+    # -------------------------------------------------------- güvenlik / limit
+    def _allow_private(self) -> bool:
+        try:
+            return bool(self.config.get("allow_local_network", False))
+        except Exception:
+            return False
+
+    def _validate_target(self, url: str) -> None:
+        """SSRF denetimi: engellenen hedefte kalıcı hata yükseltir."""
+        try:
+            validate_url(url, allow_private=self._allow_private(), resolve=True)
+        except BlockedUrlError as exc:
+            raise PermanentDownloadError(str(exc), code="blocked_url") from exc
+
+    def _open_safe(self, session: requests.Session, method: str, url: str, **kwargs):
+        """Güvenli istek aç; engellenen hedefi kalıcı indirme hatasına çevir."""
+        try:
+            return open_safe(
+                session,
+                method,
+                url,
+                allow_private=self._allow_private(),
+                **kwargs,
+            )
+        except BlockedUrlError as exc:
+            raise PermanentDownloadError(str(exc), code="blocked_url") from exc
+
+    def _consume(self, amount: int) -> None:
+        if self.shared_limiter is not None:
+            self.shared_limiter.consume(amount, self.should_stop)
+            return
+        self.limiter.consume(amount, self.should_stop)
+
+    def _attach_limiter(self) -> None:
+        if self.shared_limiter is not None and not self._limiter_attached:
+            try:
+                kbps = int(self.config.get("speed_limit_kbps", 0) or 0)
+            except (TypeError, ValueError):
+                kbps = 0
+            self.shared_limiter.attach(kbps)
+            self._limiter_attached = True
+
+    def _detach_limiter(self) -> None:
+        if self.shared_limiter is not None and self._limiter_attached:
+            self.shared_limiter.detach()
+            self._limiter_attached = False
+
+    def _note_throttle(self, retry_after: float) -> None:
+        """429/503 yanıtında tüm parçacıkları kısa süre yavaşlatır."""
+        try:
+            delay = max(1.0, min(120.0, float(retry_after or 1.0)))
+        except (TypeError, ValueError):
+            delay = 1.0
+        with self._throttle_lock:
+            self._throttle_until = max(self._throttle_until, time.monotonic() + delay)
+
+    def _wait_for_throttle(self) -> None:
+        while not self.should_stop():
+            with self._throttle_lock:
+                remaining = self._throttle_until - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(0.25, remaining))
+
     # ------------------------------------------------------------------ events
     def pause(self) -> None:
         self.pause_event.set()
@@ -205,20 +395,22 @@ class DirectDownloader:
     def _request_probe(self, headers: dict[str, str]):
         """HEAD ile hızlıca dener, gerekiyorsa Range destekli GET'e düşer."""
         try:
-            head = self.session.head(
+            head = self._open_safe(
+                self.session,
+                "head",
                 self.task.url,
                 headers=headers,
-                allow_redirects=True,
                 timeout=(20, 45),
             )
         except requests.RequestException:
             head = None
 
         if head is not None:
-            status = head.status_code
-            content_type = (head.headers.get("Content-Type") or "").lower()
-            content_length = head.headers.get("Content-Length")
-            accept_ranges = (head.headers.get("Accept-Ranges") or "").lower()
+            status = _response_status(head)
+            head_headers = _response_headers(head)
+            content_type = (head_headers.get("Content-Type") or "").lower()
+            content_length = head_headers.get("Content-Length")
+            accept_ranges = (head_headers.get("Accept-Ranges") or "").lower()
             try:
                 numeric_length = int(content_length or 0)
             except (TypeError, ValueError):
@@ -245,12 +437,13 @@ class DirectDownloader:
 
         # Range: bytes=0-0 yanıtı hem gerçek boyutu hem de çok parçalı desteği
         # gösterir; sunucu 200 dönerse tek akışa düşülür.
-        return self.session.get(
+        return self._open_safe(
+            self.session,
+            "get",
             self.task.url,
             headers={**headers, "Range": "bytes=0-0"},
-            allow_redirects=True,
-            stream=True,
             timeout=(20, 45),
+            stream=True,
         )
 
     def _wait_before_retry(self, seconds: float, attempt: int) -> None:
@@ -281,46 +474,61 @@ class DirectDownloader:
 
     def probe(self) -> None:
         self._check_stop()
+        self._validate_target(self.task.url)
         headers = self._headers()
         last_error: DownloadError | None = None
         for attempt in range(3):
             response = None
             try:
+                probe_started = time.monotonic()
                 response = self._request_probe(headers)
-                status = response.status_code
-                content_type = (response.headers.get("Content-Type") or "").lower()
-                content_length = response.headers.get("Content-Length")
-                accept_ranges = (response.headers.get("Accept-Ranges") or "").lower()
+                self.probe_latency = max(0.0, time.monotonic() - probe_started)
+                final_url = _response_url(response, self.task.url)
+                try:
+                    validate_url(
+                        final_url,
+                        allow_private=self._allow_private(),
+                        resolve=True,
+                    )
+                except BlockedUrlError as exc:
+                    raise PermanentDownloadError(str(exc), code="blocked_url") from exc
+                response_headers = _response_headers(response)
+                status = _response_status(response)
+                content_type = (response_headers.get("Content-Type") or "").lower()
+                content_length = response_headers.get("Content-Length")
+                accept_ranges = (response_headers.get("Accept-Ranges") or "").lower()
 
                 if status in RETRYABLE_STATUS or 500 <= status < 600:
                     retry_after = min(
                         120,
                         parse_retry_after(
-                            response.headers.get("Retry-After"),
+                            response_headers.get("Retry-After"),
                             default=min(30, 2 ** attempt),
                         ),
                     )
                     message = (
-                        f"Sunucu geçici olarak yanıt vermiyor (HTTP {status})."
+                        t("direct.probe.http_retryable", status=status)
                         if status in RETRYABLE_STATUS
-                        else f"Sunucu HTTP {status} döndürdü."
+                        else t("direct.probe.http_status", status=status)
                     )
                     raise error_from_http(status, message, retry_after=retry_after)
 
                 if status in (401, 403):
                     raise AuthenticationError(
-                        f"Sunucu erişimi reddetti (HTTP {status}). Site oturum/çerez istiyor olabilir."
+                        t("direct.probe.auth", status=status)
                     )
                 if status == 404:
-                    raise ResourceNotFoundError("Video bulunamadı (HTTP 404). Bağlantı eski olabilir.")
+                    raise ResourceNotFoundError(t("direct.probe.not_found"))
                 if status >= 400 and status != 416:
-                    raise error_from_http(status, f"Sunucu HTTP {status} döndürdü.")
+                    raise error_from_http(
+                        status, t("direct.probe.http_status", status=status)
+                    )
 
                 content_type_main = content_type.split(";")[0].strip()
                 if "text/html" in content_type_main or "application/xhtml" in content_type_main:
-                    raise NotDirectError("Bağlantı bir web sayfası; yt-dlp ile denenecek.")
+                    raise NotDirectError(t("direct.probe.html_page"))
 
-                content_range = response.headers.get("Content-Range") or ""
+                content_range = response_headers.get("Content-Range") or ""
                 range_total = 0
                 match = re.search(r"/\s*(\d+)\s*$", content_range)
                 if match:
@@ -339,11 +547,11 @@ class DirectDownloader:
                     # HEAD 200 + Accept-Ranges yok; Range desteklemediğini varsay.
                     self.ranges_supported = False
 
-                self.final_url = response.url or self.task.url
+                self.final_url = final_url
                 self.total = max(0, total)
-                self.etag = str(response.headers.get("ETag") or "").strip()
-                self.last_modified = str(response.headers.get("Last-Modified") or "").strip()
-                disposition = response.headers.get("Content-Disposition")
+                self.etag = str(response_headers.get("ETag") or "").strip()
+                self.last_modified = str(response_headers.get("Last-Modified") or "").strip()
+                disposition = response_headers.get("Content-Disposition")
                 filename = filename_from_url(
                     self.final_url,
                     disposition,
@@ -362,7 +570,7 @@ class DirectDownloader:
                 self.filename = filename
                 self.title_cb(self.task.title or os.path.splitext(filename)[0], filename, self.total)
                 self.log_cb(
-                    f"Probe: {self.final_url} | {self.total} bayt | "
+                    f"Probe: {redact_url(self.final_url, 200)} | {self.total} bayt | "
                     f"range={self.ranges_supported} | {self.filename}"
                 )
                 return
@@ -371,17 +579,27 @@ class DirectDownloader:
             except DownloadError as exc:
                 last_error = exc
                 if attempt < 2 and is_transient_error(exc):
-                    wait = min(120, max(exc.retry_after, min(30, 2 ** attempt)))
+                    wait = retry_wait_seconds(
+                        attempt, retry_after=exc.retry_after, cap=120.0
+                    )
                     self._wait_before_retry(wait, attempt)
                     continue
                 raise
             except requests.RequestException as exc:
-                last_error = error_from_request(exc, "Bağlantı kurulamadı")
+                last_error = error_from_request(
+                    exc, t("direct.probe.connection_failed")
+                )
                 if attempt < 2 and is_transient_error(last_error):
                     self.log_cb(
-                        f"Bağlantı yeniden denenecek ({attempt + 1}/3): {last_error}"
+                        t(
+                            "direct.probe.retry_log",
+                            attempt=attempt + 1,
+                            error=redact_url(str(last_error), 200),
+                        )
                     )
-                    self._wait_before_retry(min(30, 2 ** attempt), attempt)
+                    self._wait_before_retry(
+                        retry_wait_seconds(attempt, cap=30.0), attempt
+                    )
                     continue
                 raise last_error from exc
             finally:
@@ -392,7 +610,7 @@ class DirectDownloader:
                         pass
         if last_error is not None:
             raise last_error
-        raise DownloadError("Bağlantı incelenemedi.", code="probe_failed")
+        raise DownloadError(t("direct.probe.no_response"), code="probe_failed")
 
     def _same_device(self, first: Path, second: Path) -> bool:
         try:
@@ -416,8 +634,13 @@ class DirectDownloader:
             return
         if required > available:
             raise DiskSpaceError(
-                f"Yeterli disk alanı yok ({phase}): {human_size(required)} gerekli, "
-                f"{human_size(available)} boş. Klasör: {output_dir}"
+                t(
+                    "direct.disk.no_space",
+                    phase=phase,
+                    required=human_size(required),
+                    available=human_size(available),
+                    folder=output_dir,
+                )
             )
 
     def _check_initial_space(self) -> None:
@@ -433,7 +656,7 @@ class DirectDownloader:
             required = remaining + SPACE_MARGIN
         else:
             required = self.total + SPACE_MARGIN
-        self._ensure_space(required, "indirme")
+        self._ensure_space(required, t("direct.phase.download"))
 
     # -------------------------------------------------------------- meta/parts
     def _load_or_create_meta(self) -> None:
@@ -493,11 +716,14 @@ class DirectDownloader:
             self.part_dir.mkdir(parents=True, exist_ok=True)
             if self.ranges_supported and self.total >= 1024 * 1024:
                 configured = int(self.config.get("connections", 4) or 4)
-                # Adaptif: büyük dosyalarda daha fazla parça (daha fazla paralellik),
-                # küçük dosyalarda gereksiz parçalama yapma. Hızlı bağlantıda
-                # configured değeri üst sınır olarak kullanılır.
-                by_size = max(1, self.total // (1 * 1024 * 1024))
-                count = max(1, min(configured, by_size, 16))
+                # Adaptif: dosya boyutu + ölçülen sunucu gecikmesi + gözlenen
+                # hız birlikte değerlendirilir; küçük dosyalar bölünmez.
+                count = adaptive_connection_count(
+                    self.total,
+                    configured,
+                    latency_s=self.probe_latency,
+                    speed_bps=self._speed,
+                )
             else:
                 count = 1
             self.segments = plan_segments(self.total, count)
@@ -526,7 +752,7 @@ class DirectDownloader:
                 json.dump(self.meta, handle, ensure_ascii=False, indent=2)
             os.replace(temp, self.meta_path)
         except OSError as exc:
-            self.log_cb(f"Meta yazılamadı: {exc}")
+            self.log_cb(t("direct.meta.write_failed", error=exc))
 
     def _part_path(self, index: int) -> Path:
         return self.part_dir / f"part_{index}"
@@ -550,6 +776,30 @@ class DirectDownloader:
         if speed >= 1 * 1024 * 1024:
             return 256 * 1024
         return 128 * 1024
+
+    def _iter_content(self, response):
+        """Gövdeyi her okumada güncel hıza göre seçilen parça boyutuyla akıtır.
+
+        ``requests.Response.iter_content(chunk_size=...)`` parça boyutunu
+        yalnızca bir kez (üretici oluşturulurken) değerlendirir; bu yüzden hız
+        arttığında boyut yanıt sonuna kadar 128 KiB'de kalıyordu. Ölçümlerde
+        800 Mbit/s bağlantıda bile 128 KiB kullanıldığı görüldü; burada ham
+        akıştan her seferinde yeniden hesaplanarak okunur.
+        """
+        raw = getattr(response, "raw", None)
+        read = getattr(raw, "read", None)
+        if not callable(read):
+            yield from response.iter_content(chunk_size=self._adaptive_chunk_size())
+            return
+        while True:
+            chunk_size = self._adaptive_chunk_size()
+            try:
+                chunk = read(chunk_size, decode_content=True)
+            except TypeError:
+                chunk = read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
 
     def _adjust_bytes(self, amount: int) -> None:
         with self._lock:
@@ -623,45 +873,61 @@ class DirectDownloader:
                     headers = self._headers()
                     if self.ranges_supported or existing:
                         headers["Range"] = f"bytes={request_start}-{end if end >= 0 else ''}"
-                    with session.get(
+                    self._wait_for_throttle()
+                    if self.should_stop():
+                        return
+                    with self._open_safe(
+                        session,
+                        "get",
                         self.final_url,
                         headers=headers,
                         stream=True,
-                        allow_redirects=True,
                         timeout=(20, 90),
                     ) as response:
                         if self.should_stop():
                             return
-                        if response.status_code in RETRYABLE_STATUS:
+                        try:
+                            validate_url(
+                                str(getattr(response, "url", "") or self.final_url),
+                                allow_private=self._allow_private(),
+                                resolve=True,
+                            )
+                        except BlockedUrlError as exc:
+                            raise PermanentDownloadError(str(exc), code="blocked_url") from exc
+                        response_headers = _response_headers(response)
+                        status = _response_status(response)
+                        if status in RETRYABLE_STATUS:
                             retry_after = parse_retry_after(
-                                response.headers.get("Retry-After"),
+                                response_headers.get("Retry-After"),
                                 default=min(30, 2 ** attempt),
                             )
+                            if status in (429, 503):
+                                self._note_throttle(retry_after)
                             raise error_from_http(
-                                response.status_code,
-                                f"Sunucu geçici hata döndürdü (HTTP {response.status_code}).",
+                                status,
+                                t("direct.part.temp_error", status=status),
                                 retry_after=retry_after,
                             )
-                        if response.status_code == 416:
+                        if status == 416:
                             if expected and existing >= expected:
                                 return
                             raise PermanentDownloadError(
-                                "Sunucu istenen bayt aralığını reddetti (416).",
+                                t("direct.part.range_rejected"),
                                 code="http_416",
                             )
-                        if response.status_code not in (200, 206):
+                        if status not in (200, 206):
                             raise error_from_http(
-                                response.status_code,
-                                f"Parça isteği HTTP {response.status_code} döndürdü.",
+                                status,
+                                t("direct.part.http_status", status=status),
                             )
-                        if response.status_code == 200:
+                        if status == 200:
                             if len(self.segments) > 1 or existing > 0:
                                 # Sunucu Range'i yok saydı; tek akışa düş.
                                 self.range_failed.set()
                                 return
                             mode = "wb"
                         else:
-                            content_range = response.headers.get("Content-Range") or ""
+                            content_range = response_headers.get("Content-Range") or ""
                             match = re.match(r"bytes\s+(\d+)-", content_range)
                             if match and int(match.group(1)) != request_start:
                                 self.range_failed.set()
@@ -671,14 +937,14 @@ class DirectDownloader:
                             self._adjust_bytes(-existing)
                             existing = 0
                         with part.open(mode) as handle:
-                            for chunk in response.iter_content(chunk_size=self._adaptive_chunk_size()):
+                            for chunk in self._iter_content(response):
                                 if self.should_stop():
                                     return
                                 if not chunk:
                                     continue
                                 handle.write(chunk)
                                 self._add_bytes(len(chunk))
-                                self.limiter.consume(len(chunk), self.should_stop)
+                                self._consume(len(chunk))
                                 self._emit_progress()
                                 if self.range_failed.is_set():
                                     return
@@ -688,7 +954,7 @@ class DirectDownloader:
                     if size == existing:
                         # Sunucu ilerleme vermeden bağlantıyı kapattı.
                         raise TransientDownloadError(
-                            "İndirme beklenmedik şekilde durdu.",
+                            t("direct.download.stalled"),
                             code="stalled",
                         )
                     existing = size
@@ -698,7 +964,9 @@ class DirectDownloader:
                         return
                     if self.range_failed.is_set():
                         return
-                    error = self._as_download_error(exc, f"Parça {index + 1}")
+                    error = self._as_download_error(
+                        exc, t("direct.part.prefix", index=index + 1)
+                    )
                     if not is_transient_error(error):
                         # 403/404, SSL ve disk hatalarında boşuna geri çekilme.
                         self._set_error(error)
@@ -707,17 +975,23 @@ class DirectDownloader:
                     if attempt > MAX_PART_RETRIES:
                         self._set_error(error)
                         return
-                    wait = min(
-                        60.0,
-                        max(
+                    wait = retry_wait_seconds(
+                        attempt,
+                        retry_after=max(
                             float(retry_after),
                             float(getattr(error, "retry_after", 0.0) or 0.0),
-                            float(2 ** attempt),
                         ),
+                        cap=60.0,
                     )
                     self.log_cb(
-                        f"Parça {index + 1} yeniden deneniyor "
-                        f"({attempt}/{MAX_PART_RETRIES}, {wait:.0f} sn): {error}"
+                        t(
+                            "direct.part.retry_log",
+                            index=index + 1,
+                            attempt=attempt,
+                            total=MAX_PART_RETRIES,
+                            wait=wait,
+                            error=redact_url(str(error), 200),
+                        )
                     )
                     self._wait_before_retry(wait, attempt)
                     existing = self._part_size(index)
@@ -752,7 +1026,7 @@ class DirectDownloader:
         self._check_stop()
         if self.range_failed.is_set():
             # Range desteklenmiyormuş; baştan tek akış indir.
-            self.log_cb("Sunucu çok parçalı indirmeyi desteklemiyor; tek bağlantıya geçiliyor.")
+            self.log_cb(t("direct.segmented.fallback_log"))
             shutil.rmtree(self.part_dir, ignore_errors=True)
             self.part_dir.mkdir(parents=True, exist_ok=True)
             self.ranges_supported = False
@@ -780,7 +1054,12 @@ class DirectDownloader:
             size = self._part_size(index)
             if expected > 0 and size < expected:
                 raise TransientDownloadError(
-                    f"Parça {index + 1} eksik kaldı ({human_size(size)} / {human_size(expected)}).",
+                    t(
+                        "direct.part.incomplete",
+                        index=index + 1,
+                        size=human_size(size),
+                        expected=human_size(expected),
+                    ),
                     code="incomplete_part",
                 )
 
@@ -806,43 +1085,59 @@ class DirectDownloader:
                 headers = self._headers()
                 if existing and self.ranges_supported:
                     headers["Range"] = f"bytes={existing}-"
-                with self.session.get(
+                self._wait_for_throttle()
+                if self.should_stop():
+                    return
+                with self._open_safe(
+                    self.session,
+                    "get",
                     self.final_url,
                     headers=headers,
                     stream=True,
-                    allow_redirects=True,
                     timeout=(20, 90),
                 ) as response:
                     if self.should_stop():
                         return
-                    if response.status_code in RETRYABLE_STATUS:
+                    try:
+                        validate_url(
+                            str(getattr(response, "url", "") or self.final_url),
+                            allow_private=self._allow_private(),
+                            resolve=True,
+                        )
+                    except BlockedUrlError as exc:
+                        raise PermanentDownloadError(str(exc), code="blocked_url") from exc
+                    response_headers = _response_headers(response)
+                    status = _response_status(response)
+                    if status in RETRYABLE_STATUS:
                         retry_after = parse_retry_after(
-                            response.headers.get("Retry-After"),
+                            response_headers.get("Retry-After"),
                             default=min(30, 2 ** attempt),
                         )
+                        if status in (429, 503):
+                            self._note_throttle(retry_after)
                         raise error_from_http(
-                            response.status_code,
-                            f"Sunucu geçici hata döndürdü (HTTP {response.status_code}).",
+                            status,
+                            t("direct.part.temp_error", status=status),
                             retry_after=retry_after,
                         )
-                    if response.status_code == 416:
+                    if status == 416:
                         if self.total and existing >= self.total:
                             return
                         raise PermanentDownloadError(
-                            "Sunucu istenen bayt aralığını reddetti (416).",
+                            t("direct.part.range_rejected"),
                             code="http_416",
                         )
-                    if response.status_code not in (200, 206):
+                    if status not in (200, 206):
                         raise error_from_http(
-                            response.status_code,
-                            f"Sunucu HTTP {response.status_code} döndürdü.",
+                            status,
+                            t("direct.probe.http_status", status=status),
                         )
-                    if response.status_code == 200:
+                    if status == 200:
                         if existing:
                             self._adjust_bytes(-existing)
                             existing = 0
                         mode = "wb"
-                        content_length = response.headers.get("Content-Length")
+                        content_length = response_headers.get("Content-Length")
                         if content_length and not self.total:
                             try:
                                 self.total = int(content_length)
@@ -851,7 +1146,7 @@ class DirectDownloader:
                             except ValueError:
                                 pass
                     else:
-                        content_range = response.headers.get("Content-Range") or ""
+                        content_range = response_headers.get("Content-Range") or ""
                         match = re.search(r"/\s*(\d+)\s*$", content_range)
                         if match and not self.total:
                             self.total = int(match.group(1))
@@ -867,14 +1162,14 @@ class DirectDownloader:
                         else:
                             mode = "ab" if existing > 0 else "wb"
                     with part.open(mode) as handle:
-                        for chunk in response.iter_content(chunk_size=self._adaptive_chunk_size()):
+                        for chunk in self._iter_content(response):
                             if self.should_stop():
                                 return
                             if not chunk:
                                 continue
                             handle.write(chunk)
                             self._add_bytes(len(chunk))
-                            self.limiter.consume(len(chunk), self.should_stop)
+                            self._consume(len(chunk))
                             self._emit_progress()
                 size = self._part_size(0)
                 if not self.total:
@@ -884,7 +1179,7 @@ class DirectDownloader:
                     return
                 if size == existing:
                     raise TransientDownloadError(
-                        "İndirme beklenmedik şekilde durdu.",
+                        t("direct.download.stalled"),
                         code="stalled",
                     )
                 existing = size
@@ -898,16 +1193,22 @@ class DirectDownloader:
                 attempt += 1
                 if attempt > MAX_PART_RETRIES:
                     raise error from exc
-                wait = min(
-                    60.0,
-                    max(
+                wait = retry_wait_seconds(
+                    attempt,
+                    retry_after=max(
                         float(retry_after),
                         float(getattr(error, "retry_after", 0.0) or 0.0),
-                        float(2 ** attempt),
                     ),
+                    cap=60.0,
                 )
                 self.log_cb(
-                    f"Yeniden deneniyor ({attempt}/{MAX_PART_RETRIES}, {wait:.0f} sn): {error}"
+                    t(
+                        "direct.retry_log",
+                        attempt=attempt,
+                        total=MAX_PART_RETRIES,
+                        wait=wait,
+                        error=redact_url(str(error), 200),
+                    )
                 )
                 self._wait_before_retry(wait, attempt)
                 existing = self._part_size(0)
@@ -925,7 +1226,7 @@ class DirectDownloader:
             self._part_path(0), output_dir
         )
         if copy_required and self.total:
-            self._ensure_space(self.total + SPACE_MARGIN, "birleştirme")
+            self._ensure_space(self.total + SPACE_MARGIN, t("direct.phase.merge"))
         if len(self.segments) == 1:
             part = self._part_path(0)
             try:
@@ -941,6 +1242,11 @@ class DirectDownloader:
                             shutil.copyfileobj(in_handle, out_handle, length=1024 * 1024)
                         if self.should_stop():
                             raise DownloadCanceled()
+                    out_handle.flush()
+                    try:
+                        os.fsync(out_handle.fileno())
+                    except OSError:
+                        pass
                 os.replace(temp_path, final_path)
             except Exception as exc:
                 try:
@@ -948,18 +1254,27 @@ class DirectDownloader:
                 except OSError:
                     pass
                 if isinstance(exc, OSError):
-                    raise error_from_os(exc, "Birleştirme başarısız") from exc
+                    raise error_from_os(exc, t("direct.merge.failed")) from exc
                 raise
-        shutil.rmtree(self.part_dir, ignore_errors=True)
-        # Bütünlük: boyut + (isteğe bağlı) SHA-256 özeti.
-        try:
-            if self.total and os.path.getsize(final_path) != self.total:
+        # Bütünlük: boyut beklenenle uyuşmuyorsa bozuk hedef dosyayı bırakma
+        # ve parçaları henüz silme; kullanıcı yeniden deneyebilsin.
+        if self.total:
+            actual_size = -1
+            try:
+                actual_size = os.path.getsize(final_path)
+            except OSError:
+                actual_size = -1
+            if actual_size != self.total:
+                for cleanup_path in (final_path, Path(str(final_path) + ".sha256")):
+                    try:
+                        cleanup_path.unlink()
+                    except OSError:
+                        pass
                 raise TransientDownloadError(
-                    "Birleştirilen dosya boyutu beklenenle eşleşmiyor.",
+                    t("direct.merge.size_mismatch"),
                     code="size_mismatch",
                 )
-        except OSError:
-            pass
+        shutil.rmtree(self.part_dir, ignore_errors=True)
         if bool(self.config.get("verify_integrity", True)):
             try:
                 import hashlib
@@ -973,11 +1288,18 @@ class DirectDownloader:
                 sidecar = Path(str(final_path) + ".sha256")
                 sidecar.write_text(f"{digest}  {Path(final_path).name}\n", encoding="utf-8")
             except Exception as exc:
-                self.log_cb(f"Bütünlük özeti hesaplanamadı: {exc}")
+                self.log_cb(t("direct.integrity.log_failed", error=exc))
         return str(final_path)
 
     # --------------------------------------------------------------------- run
     def run(self) -> str:
+        self._attach_limiter()
+        try:
+            return self._run()
+        finally:
+            self._detach_limiter()
+
+    def _run(self) -> str:
         self.status_cb("analyzing", t("task.detail.probing"))
         self.probe()
         self._check_stop()
@@ -996,10 +1318,15 @@ class DirectDownloader:
             downloaded = sum(self._part_size(i) for i in range(len(self.segments)))
             if downloaded < self.total:
                 raise TransientDownloadError(
-                    f"İndirme tamamlanmadı ({human_size(downloaded)} / {human_size(self.total)}).",
+                    t(
+                        "direct.download.incomplete",
+                        downloaded=human_size(downloaded),
+                        total=human_size(self.total),
+                    ),
                     code="incomplete_download",
                 )
         return self._merge_parts()
 
     def cleanup(self) -> None:
+        self._detach_limiter()
         shutil.rmtree(self.part_dir, ignore_errors=True)

@@ -27,20 +27,21 @@
     <div id="pageUrl" class="page-url"></div>
     <div class="page-actions">
       <select id="quality" title="İndirme kalitesi">
-        <option value="best">En iyi kalite</option>
+        <option value="best">En iyi kalite (video + ses)</option>
         <option value="2160">2160p (4K)</option>
         <option value="1440">1440p (2K)</option>
         <option value="1080">1080p</option>
         <option value="720">720p</option>
         <option value="480">480p</option>
-        <option value="audio">Ses (MP3)</option>
+        <option value="audio">Sadece ses (MP3)</option>
       </select>
-      <button id="downloadPage" class="primary" type="button">Bu sayfayı indir</button>
+      <button id="downloadPage" class="primary" type="button">Videoyu indir</button>
     </div>
+    <div id="primarySource" class="primary-source">En iyi video kaynağı otomatik seçilir.</div>
   </section>
 
   <div class="list-head">
-    <span>Yakalanan videolar <b id="count">0</b></span>
+    <span>Bu sayfadaki videolar <b id="count">0</b></span>
     <button id="clear" class="link" type="button">Temizle</button>
   </div>
 
@@ -53,20 +54,18 @@
   </div>
 
   <footer>
-    <label class="toggle">
+    <label class="toggle" title="Yakalanan bağlantıları uygulamanın listesine otomatik ekler">
       <input type="checkbox" id="autoSend">
-      <span>Otomatik gönder</span>
+      <span>Yakalananları uygulamaya otomatik gönder</span>
     </label>
-    <button id="sendAll" class="secondary" type="button">Tümünü gönder</button>
   </footer>
 
-  <section class="page-card" style="margin-top: 10px;">
+  <section class="page-card" id="securityCard" style="margin-top: 10px;">
     <div class="eyebrow">GÜVENLİK</div>
-    <label class="toggle" style="cursor: pointer; gap: 7px; font-size: 11px; color: var(--muted); user-select: none;">
-      <input type="checkbox" id="requireToken">
-      <span>Erişim tokeni zorunlu kıl</span>
-    </label>
-    <input type="text" id="apiToken" placeholder="Uygulama ayarlarından token girin" style="width: 100%; margin-top: 6px; background: #0f131c; color: var(--text); border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; font: inherit; font-size: 11.5px; outline: none;">
+    <div style="margin-top: 6px; color: var(--muted); font-size: 11px; line-height: 1.45;">
+      Uygulamadaki Ayarlar → Erişim anahtarı’nı kopyalayıp buraya yapıştırın. Yeni kurulumlarda anahtar otomatik üretilir.
+    </div>
+    <input type="text" id="apiToken" placeholder="Ayarlar’daki erişim anahtarını buraya yapıştırın" autocomplete="off" spellcheck="false" style="width: 100%; margin-top: 6px; background: #0f131c; color: var(--text); border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; font: inherit; font-size: 11.5px; outline: none;">
   </section>
 
   <div id="toast" class="toast" role="status"></div>

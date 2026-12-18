@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import threading
 import tkinter as tk
+from collections import deque
 from tkinter import messagebox, ttk
 
 from core.i18n import t
@@ -21,6 +22,7 @@ from .theme import (
     CARD_ALT,
     CARD_HOVER,
     MUTED,
+    RED,
     TEXT,
     TEXT_DIM,
     font,
@@ -84,7 +86,12 @@ class DownloadsPage(tk.Frame):
             t("downloads.empty_title"),
             t("downloads.empty_message"),
             t("downloads.empty_action_captures"),
-            lambda: self.app.show_page("captures"),
+            lambda: self.app.show_page("extension"),
+            steps=[
+                (t("downloads.empty_step1_title"), t("downloads.empty_step1_desc")),
+                (t("downloads.empty_step2_title"), t("downloads.empty_step2_desc")),
+                (t("downloads.empty_step3_title"), t("downloads.empty_step3_desc")),
+            ],
         )
         self.empty.pack(fill="x")
 
@@ -92,31 +99,35 @@ class DownloadsPage(tk.Frame):
         card = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
         card.pack(fill="x")
 
+        accent = tk.Frame(card, bg=ACCENT, width=4)
+        accent.pack(side="left", fill="y")
+
         inner = tk.Frame(card, bg=CARD)
-        inner.pack(fill="x", padx=18, pady=(15, 16))
+        inner.pack(side="left", fill="both", expand=True, padx=20, pady=(16, 16))
 
         head = tk.Frame(inner, bg=CARD)
-        head.pack(fill="x", pady=(0, 10))
-        tk.Label(head, text=t("downloads.new_download"), bg=CARD, fg=TEXT, font=font(12, "bold")).pack(side="left")
+        head.pack(fill="x", pady=(0, 12))
+        title_box = tk.Frame(head, bg=CARD)
+        title_box.pack(side="left", fill="x", expand=True)
         tk.Label(
-            head,
+            title_box,
+            text=t("downloads.new_download"),
+            bg=CARD,
+            fg=TEXT,
+            font=font(15, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+        tk.Label(
+            title_box,
             text=t("downloads.new_download_subtitle"),
             bg=CARD,
             fg=MUTED,
             font=font(9),
-        ).pack(side="left", padx=(10, 0), pady=(3, 0))
+            anchor="w",
+            justify="left",
+            wraplength=640,
+        ).pack(fill="x", pady=(3, 0))
 
-        paste = make_button(head, t("downloads.paste"), self.paste_from_clipboard, kind="link", size=9, bg=CARD, pady=2)
-        paste.pack(side="right")
-        make_button(
-            head,
-            t("downloads.batch"),
-            self.open_batch_dialog,
-            kind="link",
-            size=9,
-            bg=CARD,
-            pady=2,
-        ).pack(side="right", padx=(0, 8))
         make_button(
             head,
             t("downloads.open_folder"),
@@ -125,7 +136,16 @@ class DownloadsPage(tk.Frame):
             size=9,
             bg=CARD,
             pady=2,
-        ).pack(side="right", padx=(0, 8))
+        ).pack(side="right", anchor="n")
+        make_button(
+            head,
+            t("downloads.batch"),
+            self.open_batch_dialog,
+            kind="link",
+            size=9,
+            bg=CARD,
+            pady=2,
+        ).pack(side="right", anchor="n", padx=(0, 10))
 
         row = tk.Frame(inner, bg=CARD)
         row.pack(fill="x")
@@ -134,19 +154,29 @@ class DownloadsPage(tk.Frame):
             row,
             placeholder=t("downloads.url_placeholder"),
             bg=theme.CARD_ALT,
-            font=font(11),
+            font=font(12),
         )
-        self.url_entry.pack(side="left", fill="x", expand=True, ipady=7)
+        self.url_entry.pack(side="left", fill="x", expand=True, ipady=9)
         self.url_entry.bind("<Return>", lambda _event: self.add_download())
+
+        make_button(
+            row,
+            t("downloads.paste"),
+            self.paste_from_clipboard,
+            kind="subtle",
+            size=10,
+            padx=14,
+            pady=9,
+        ).pack(side="left", padx=(8, 0))
 
         self.quality_combo = ttk.Combobox(
             row,
             state="readonly",
             values=[QUALITY_TO_LABEL[code] for code in QUALITY_ORDER],
-            width=17,
-            font=font(9),
+            width=18,
+            font=font(10),
         )
-        self.quality_combo.pack(side="left", padx=(10, 0), ipady=2)
+        self.quality_combo.pack(side="left", padx=(8, 0), ipady=4)
         default_quality = str(self.app.cfg.get("default_quality", "best") or "best")
         self.quality_combo.set(QUALITY_TO_LABEL.get(default_quality, QUALITY_TO_LABEL["best"]))
 
@@ -156,10 +186,19 @@ class DownloadsPage(tk.Frame):
             self.add_download,
             kind="primary",
             size=10,
-            padx=22,
+            padx=20,
             pady=9,
         )
-        self.add_button.pack(side="left", padx=(10, 0))
+        self.add_button.pack(side="left", padx=(8, 0))
+
+        tk.Label(
+            inner,
+            text=t("downloads.hero_hint"),
+            bg=CARD,
+            fg=MUTED,
+            font=font(8),
+            anchor="w",
+        ).pack(fill="x", pady=(10, 0))
 
     def _build_filter_bar(self) -> None:
         bar = tk.Frame(self, bg=BG)
@@ -202,22 +241,43 @@ class DownloadsPage(tk.Frame):
 
         actions = tk.Frame(bar, bg=BG)
         actions.pack(side="right")
-        self.sort_combo = ttk.Combobox(
+        self.more_button = make_button(
             actions,
-            state="readonly",
-            values=[t("downloads.sort.created"), t("downloads.sort.size"), t("downloads.sort.title")],
-            width=12,
-            font=font(8),
+            t("downloads.more"),
+            self._open_more_menu,
+            kind="ghost",
+            size=9,
+            bg=BG,
+            padx=14,
+            pady=6,
         )
-        self.sort_combo.pack(side="left", padx=(0, 6), ipady=1)
-        self.sort_combo.bind("<<ComboboxSelected>>", self._on_sort_change)
-        make_button(actions, t("downloads.pause_all"), self.pause_all, kind="ghost", size=8, bg=BG).pack(side="left", padx=(0, 6))
-        make_button(actions, t("downloads.resume_all"), self.resume_all, kind="ghost", size=8, bg=BG).pack(side="left", padx=(0, 6))
-        make_button(actions, t("downloads.retry_failed"), self.retry_failed, kind="ghost", size=8, bg=BG).pack(side="left", padx=(0, 6))
-        make_button(actions, t("downloads.clear_finished"), self.clear_finished, kind="ghost", size=8, bg=BG).pack(side="left", padx=(0, 6))
-        make_button(actions, t("downloads.clear_all"), self.clear_all, kind="danger", size=8, bg=BG).pack(side="left")
+        self.more_button.pack(side="left")
+
+        self._more_menu = theme.make_menu(self)
+        self._more_menu.add_command(label=t("downloads.sort_by_created"), command=lambda: self._sort_by("created"))
+        self._more_menu.add_command(label=t("downloads.sort_by_size"), command=lambda: self._sort_by("size"))
+        self._more_menu.add_command(label=t("downloads.sort_by_title"), command=lambda: self._sort_by("title"))
+        self._more_menu.add_separator()
+        self._more_menu.add_command(label=t("downloads.pause_all"), command=self.pause_all)
+        self._more_menu.add_command(label=t("downloads.resume_all"), command=self.resume_all)
+        self._more_menu.add_command(label=t("downloads.retry_failed"), command=self.retry_failed)
+        self._more_menu.add_separator()
+        self._more_menu.add_command(label=t("downloads.clear_finished"), command=self.clear_finished)
+        self._more_menu.add_command(
+            label=t("downloads.clear_all"),
+            command=self.clear_all,
+            foreground=RED,
+            activeforeground=RED,
+        )
 
         self._paint_filters()
+
+    def _open_more_menu(self) -> None:
+        theme.popup_menu(self.more_button, self._more_menu)
+
+    def _sort_by(self, key: str) -> None:
+        self.app.manager.sort_queue(key)
+        self.app.refresh_now()
 
     # ------------------------------------------------------------------ eylemler
     def add_download(self) -> None:
@@ -285,8 +345,8 @@ class DownloadsPage(tk.Frame):
     def _queue_url(self, url: str, quality: str) -> None:
         try:
             task, duplicate = self.app.manager.add_url(url, quality=quality)
-        except ValueError as exc:
-            self.app.toast(str(exc), "error")
+        except ValueError:
+            self.app.toast(t("downloads.toast.invalid_url"), "error")
             return
         except Exception as exc:
             self.app.toast(t("downloads.toast.add_failed", error=exc), "error")
@@ -356,7 +416,7 @@ class DownloadsPage(tk.Frame):
             bd=0,
             highlightthickness=1,
             highlightbackground=BORDER,
-            highlightcolor="#6d8dff",
+            highlightcolor=ACCENT,
             font=font(10),
             wrap="none",
             undo=True,
@@ -472,7 +532,7 @@ class DownloadsPage(tk.Frame):
     def _paint_filters(self) -> None:
         for key, button in self._filter_buttons.items():
             if key == self._filter:
-                button.configure(bg=ACCENT_SOFT, fg=ACCENT, highlightbackground="#33477d")
+                button.configure(bg=ACCENT_SOFT, fg=ACCENT, highlightbackground=ACCENT)
             else:
                 button.configure(bg=BG, fg=TEXT_DIM, highlightbackground=BORDER)
 
@@ -532,23 +592,62 @@ class DownloadsPage(tk.Frame):
     def _build_stats_bar(self) -> None:
         bar = tk.Frame(self, bg=BG)
         bar.pack(fill="x", pady=(8, 0))
-        self.stats_label = tk.Label(bar, text="", bg=BG, fg=MUTED, font=font(8), anchor="w")
+        top = tk.Frame(bar, bg=BG)
+        top.pack(fill="x")
+        self.stats_label = tk.Label(top, text="", bg=BG, fg=MUTED, font=font(8), anchor="w")
         self.stats_label.pack(side="left")
+        self.extra_stats_label = tk.Label(top, text="", bg=BG, fg=MUTED, font=font(8), anchor="e")
+        self.extra_stats_label.pack(side="right")
+        self._speed_history: deque[float] = deque(maxlen=90)
+        self.speed_graph = tk.Canvas(
+            bar,
+            height=44,
+            bg=CARD,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            bd=0,
+        )
+        self.speed_graph.pack(fill="x", pady=(6, 0))
+        self.speed_graph.bind("<Configure>", lambda _event: self._draw_speed_graph())
+
+    def _draw_speed_graph(self) -> None:
+        """Son ~1 dakikalık toplam indirme hızını küçük bir alan grafiğiyle çizer."""
+        canvas = getattr(self, "speed_graph", None)
+        if canvas is None:
+            return
+        try:
+            width = max(1, canvas.winfo_width())
+            height = max(1, canvas.winfo_height())
+            canvas.delete("all")
+            values = list(getattr(self, "_speed_history", []) or [])
+            if len(values) < 2:
+                return
+            peak = max(max(values), 1.0)
+            count = len(values)
+            points: list[float] = []
+            for index, value in enumerate(values):
+                x = width * index / (count - 1)
+                y = height - 4 - (max(0.0, value) / peak) * (height - 12)
+                points.extend((x, y))
+            polygon = [0.0, float(height), *points, float(width), float(height)]
+            canvas.create_polygon(polygon, fill=ACCENT_SOFT, outline="")
+            canvas.create_line(*points, fill=ACCENT, width=2, smooth=True)
+            from core.utils import human_speed
+
+            canvas.create_text(
+                width - 8,
+                10,
+                text=human_speed(peak),
+                anchor="e",
+                fill=MUTED,
+                font=font(8),
+            )
+        except Exception:
+            pass
 
     def _on_search_change(self) -> None:
         self._search_query = self.search_entry.value().strip()
         self.update_tasks(self._tasks)
-
-    def _on_sort_change(self, _event=None) -> None:
-        label = self.sort_combo.get()
-        mapping = {
-            t("downloads.sort.created"): "created",
-            t("downloads.sort.size"): "size",
-            t("downloads.sort.title"): "title",
-        }
-        key = mapping.get(label, "created")
-        self.app.manager.sort_queue(key)
-        self.app.refresh_now()
 
     # ------------------------------------------------------------------ güncelle
     def update_snapshot(self, snapshot: dict) -> None:
@@ -560,9 +659,30 @@ class DownloadsPage(tk.Frame):
             errors = stats.get("errors", 0)
             total_dl = sum(int(t.get("downloaded") or 0) for t in self._tasks)
             from core.utils import human_size, human_speed
+            speed_value = float(stats.get("speed", 0) or 0)
             self.stats_label.configure(
-                text=f"Tamamlanan: {completed}  ·  Hatalı: {errors}  ·  İndirilen: {human_size(total_dl)}  ·  Hız: {human_speed(stats.get('speed', 0))}"
+                text=t(
+                    "downloads.stats",
+                    completed=completed,
+                    errors=errors,
+                    size=human_size(total_dl),
+                    speed=human_speed(speed_value),
+                )
             )
+            self._speed_history.append(speed_value)
+            self._draw_speed_graph()
+            if hasattr(self, "extra_stats_label"):
+                today_text = human_size(int(stats.get("today_bytes", 0) or 0))
+                peak_text = human_speed(float(stats.get("peak_speed", 0) or 0))
+                rate = int(round(float(stats.get("success_rate", 0) or 0) * 100))
+                self.extra_stats_label.configure(
+                    text=t(
+                        "downloads.stats.extra",
+                        today=today_text,
+                        peak=peak_text,
+                        rate=rate,
+                    )
+                )
         except Exception:
             pass
 

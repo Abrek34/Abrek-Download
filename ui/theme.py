@@ -14,6 +14,12 @@ DARK = {
     "BG": "#0d1017",
     "BG_SOFT": "#11151e",
     "SIDEBAR": "#0a0d13",
+    "SIDEBAR_ACTIVE": "#151c2a",
+    "SIDEBAR_HOVER": "#10141d",
+    "SIDEBAR_MUTED": "#59647a",
+    "MENU_BG": "#151a24",
+    "MENU_FG": "#edf1f8",
+    "MENU_ACTIVE_BG": "#1a2544",
     "CARD": "#151a24",
     "CARD_ALT": "#1a2130",
     "CARD_HOVER": "#1f2737",
@@ -41,6 +47,12 @@ LIGHT = {
     "BG": "#f5f7fb",
     "BG_SOFT": "#eef2f8",
     "SIDEBAR": "#ffffff",
+    "SIDEBAR_ACTIVE": "#eef2ff",
+    "SIDEBAR_HOVER": "#f7f9ff",
+    "SIDEBAR_MUTED": "#8a94a6",
+    "MENU_BG": "#ffffff",
+    "MENU_FG": "#1b2230",
+    "MENU_ACTIVE_BG": "#e0e7ff",
     "CARD": "#ffffff",
     "CARD_ALT": "#f0f3f9",
     "CARD_HOVER": "#e6ecf5",
@@ -359,3 +371,31 @@ def make_badge(parent: tk.Misc, text: str, fg: str, bg: str, size: int = 8) -> t
         padx=8,
         pady=2,
     )
+
+
+def make_menu(parent: tk.Misc) -> tk.Menu:
+    """Tema renkleriyle boş bir açılır menü oluşturur."""
+    return tk.Menu(
+        parent,
+        tearoff=0,
+        bg=MENU_BG,
+        fg=MENU_FG,
+        activebackground=MENU_ACTIVE_BG,
+        activeforeground=MENU_FG,
+        bd=0,
+        relief="flat",
+        font=font(9),
+    )
+
+
+def popup_menu(button: tk.Misc, menu: tk.Menu) -> None:
+    """Menüyü düğmenin hemen altında açar."""
+    try:
+        x = button.winfo_rootx()
+        y = button.winfo_rooty() + button.winfo_height() + 2
+        menu.tk_popup(x, y)
+    finally:
+        try:
+            menu.grab_release()
+        except tk.TclError:
+            pass

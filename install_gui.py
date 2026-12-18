@@ -15,9 +15,6 @@ import sys
 import threading
 from pathlib import Path
 
-import tkinter as tk
-from tkinter import messagebox, ttk
-
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -28,53 +25,90 @@ from core.installer import (
     detect_json,
     install_script_args,
     is_app_running,
-    js_runtime_install_command,
     launch_command,
-    manual_install_command,
     update_command,
 )
 from installer_strings import tr
-from ui.theme import (
-    ACCENT,
-    BG,
-    BG_SOFT,
-    BORDER,
-    CARD,
-    CARD_ALT,
-    GREEN,
-    GREEN_SOFT,
-    MUTED,
-    RED,
-    RED_SOFT,
-    TEXT,
-    TEXT_DIM,
-    YELLOW,
-    YELLOW_SOFT,
-    ellipsize,
-    font,
-    make_button,
-    mono,
-    setup_style,
-)
 
 CHECK_ORDER = (
     "python",
     "tkinter",
     "venv",
     "packages",
+    "system_tools",
     "ffmpeg",
     "ffprobe",
     "js_runtime",
+    "geckodriver",
     "menu_entry",
     "desktop_shortcut",
 )
 
-STATUS_STYLE = {
-    "ok": (GREEN, GREEN_SOFT),
-    "warn": (YELLOW, YELLOW_SOFT),
-    "missing": (RED, RED_SOFT),
-    "off": (MUTED, CARD_ALT),
-}
+STATUS_STYLE: dict[str, tuple[str, str]] = {}
+
+
+def _load_gui() -> None:
+    """Tkinter ve tema bağımlılıklarını yalnızca arayüz açılırken yükler.
+
+    Böylece ``install_gui.py --detect/--version/--help`` Tkinter veya
+    üçüncü taraf Python paketleri olmadan da çalışabilir.
+    """
+    import tkinter as _tk
+    from tkinter import messagebox as _messagebox, ttk as _ttk
+    from ui.theme import (
+        ACCENT,
+        BG,
+        BG_SOFT,
+        BORDER,
+        CARD,
+        CARD_ALT,
+        GREEN,
+        GREEN_SOFT,
+        MUTED,
+        RED,
+        RED_SOFT,
+        TEXT,
+        TEXT_DIM,
+        YELLOW,
+        YELLOW_SOFT,
+        ellipsize as _ellipsize,
+        font as _font,
+        make_button as _make_button,
+        mono as _mono,
+        setup_style as _setup_style,
+    )
+
+    globals().update(
+        tk=_tk,
+        ttk=_ttk,
+        messagebox=_messagebox,
+        ACCENT=ACCENT,
+        BG=BG,
+        BG_SOFT=BG_SOFT,
+        BORDER=BORDER,
+        CARD=CARD,
+        CARD_ALT=CARD_ALT,
+        GREEN=GREEN,
+        GREEN_SOFT=GREEN_SOFT,
+        MUTED=MUTED,
+        RED=RED,
+        RED_SOFT=RED_SOFT,
+        TEXT=TEXT,
+        TEXT_DIM=TEXT_DIM,
+        YELLOW=YELLOW,
+        YELLOW_SOFT=YELLOW_SOFT,
+        ellipsize=_ellipsize,
+        font=_font,
+        make_button=_make_button,
+        mono=_mono,
+        setup_style=_setup_style,
+        STATUS_STYLE={
+            "ok": (GREEN, GREEN_SOFT),
+            "warn": (YELLOW, YELLOW_SOFT),
+            "missing": (RED, RED_SOFT),
+            "off": (MUTED, CARD_ALT),
+        },
+    )
 
 
 class InstallerApp:
@@ -82,16 +116,14 @@ class InstallerApp:
         self.root = tk.Tk()
         self.root.title(tr("title"))
         self.root.configure(bg=BG)
-        self.root.minsize(900, 640)
-        self._center(1000, 720)
+        self.root.minsize(900, 680)
+        self._center(1000, 780)
 
         self._queue: queue.Queue = queue.Queue()
         self._busy = False
         self._detecting = False
         self._action = ""
-        self._pending_install = (False, False, False)
         self._detect_data: dict = {}
-        self._system_available = False
         self._proc: subprocess.Popen | None = None
         self._images: list[tk.PhotoImage] = []
 
@@ -262,16 +294,14 @@ class InstallerApp:
         self.menu_var = tk.IntVar(value=1)
         self.desktop_var = tk.IntVar(value=1)
         self.prepare_var = tk.IntVar(value=1)
-        self.system_var = tk.IntVar(value=0)
 
         self.menu_check = self._checkbutton(card, tr("option.menu"), self.menu_var)
         self.desktop_check = self._checkbutton(card, tr("option.desktop"), self.desktop_var)
         self.prepare_check = self._checkbutton(card, tr("option.prepare"), self.prepare_var)
-        self.system_check = self._checkbutton(card, tr("option.system"), self.system_var)
 
-        self.system_hint = tk.Label(
+        self.deps_hint = tk.Label(
             card,
-            text=tr("option.system_none"),
+            text=tr("option.deps_hint"),
             bg=CARD,
             fg=MUTED,
             font=font(8),
@@ -279,7 +309,7 @@ class InstallerApp:
             justify="left",
             wraplength=500,
         )
-        self.system_hint.pack(fill="x", padx=32, pady=(0, 12))
+        self.deps_hint.pack(fill="x", padx=32, pady=(0, 12))
 
     def _checkbutton(self, parent: tk.Misc, text: str, variable: tk.IntVar) -> tk.Checkbutton:
         widget = tk.Checkbutton(
@@ -455,23 +485,19 @@ class InstallerApp:
 
         menu_installed = checks.get("menu_entry", {}).get("status") == "ok"
         desktop_installed = checks.get("desktop_shortcut", {}).get("status") == "ok"
-        packages_ok = checks.get("packages", {}).get("status") == "ok"
         self.menu_var.set(0 if menu_installed else 1)
         self.desktop_var.set(0 if desktop_installed else 1)
-        self.prepare_var.set(0 if packages_ok else 1)
+        # Bağımlılıklar hazır olsa bile "Kur" tüm eksikleri denetler; bu
+        # seçenek varsayılan olarak açıktır.
+        self.prepare_var.set(1)
 
         missing = list(data.get("missing_system_packages") or [])
-        command = list(data.get("system_install_command") or [])
-        self._system_available = bool(missing and command)
-        self.system_var.set(1 if self._system_available else 0)
-        self.system_check.configure(state="normal" if self._system_available else "disabled")
         if missing:
-            hint = tr("option.system_hint", packages=", ".join(missing))
-            if not command:
-                hint += "\n" + tr("option.system_manual", command=self._manual_command(missing))
+            self.deps_hint.configure(
+                text=tr("option.deps_missing", packages=", ".join(missing))
+            )
         else:
-            hint = tr("option.system_none")
-        self.system_hint.configure(text=hint)
+            self.deps_hint.configure(text=tr("option.deps_hint"))
 
         self.install_button.configure(
             text=tr("button.reinstall") if (menu_installed or desktop_installed) else tr("button.install")
@@ -529,9 +555,6 @@ class InstallerApp:
             self.prepare_check,
         ):
             widget.configure(state=state)
-        self.system_check.configure(
-            state="normal" if (not busy and self._system_available) else "disabled"
-        )
         if busy:
             self.progress.start(12)
             self.footer.configure(
@@ -564,32 +587,9 @@ class InstallerApp:
         menu = self.menu_var.get() == 1
         desktop = self.desktop_var.get() == 1
         prepare = self.prepare_var.get() == 1
-        system = self.system_var.get() == 1 and self._system_available
-        js_command = list(self._detect_data.get("js_install_command") or [])
-        if not any((menu, desktop, prepare, system)) and not js_command:
+        if not any((menu, desktop, prepare)):
             messagebox.showwarning(tr("msg.nothing_title"), tr("msg.nothing"))
             return
-        self._pending_install = (menu, desktop, prepare)
-
-        if js_command:
-            self._log(tr("log.js"), "cmd")
-            self._run(js_command, "js", tr("option.js"))
-            return
-
-        if system:
-            command = list(self._detect_data.get("system_install_command") or [])
-            if command:
-                self._log(tr("log.system"), "cmd")
-                self._run(command, "system", tr("option.system"))
-                return
-            missing = list(self._detect_data.get("missing_system_packages") or [])
-            manual = self._manual_command(missing)
-            self._log(tr("log.manual", command=manual), "warn")
-            messagebox.showwarning(
-                tr("msg.system_manual_title"),
-                tr("msg.system_manual", command=manual),
-            )
-
         self._run_install_script(menu, desktop, prepare)
 
     def _run_install_script(self, menu: bool, desktop: bool, prepare: bool) -> None:
@@ -605,7 +605,6 @@ class InstallerApp:
             return
         if not messagebox.askyesno(tr("msg.uninstall_title"), tr("msg.uninstall")):
             return
-        self._pending_install = (False, False, False)
         self._run(
             install_script_args(False, False, False, uninstall=True),
             "uninstall",
@@ -689,45 +688,6 @@ class InstallerApp:
         action = self._action
         self._action = ""
 
-        if action == "js":
-            if code == 0:
-                self._log(tr("log.js_done"), "ok")
-                command = list(self._detect_data.get("system_install_command") or [])
-                menu, desktop, prepare = self._pending_install
-                if command:
-                    self._run(command, "system", tr("option.system"))
-                elif menu or desktop or prepare:
-                    self._run_install_script(menu, desktop, prepare)
-                else:
-                    self.refresh()
-                    messagebox.showinfo(tr("msg.install_done_title"), tr("log.js_done"))
-            else:
-                self._log(tr("log.js_failed"), "error")
-                messagebox.showerror(
-                    tr("msg.failed_title"),
-                    tr("msg.failed", code=code),
-                )
-                self.refresh()
-            return
-
-        if action == "system":
-            if code == 0:
-                self._log(tr("log.system_done"), "ok")
-                menu, desktop, prepare = self._pending_install
-                if menu or desktop or prepare:
-                    self._run_install_script(menu, desktop, prepare)
-                else:
-                    self.refresh()
-                    messagebox.showinfo(tr("msg.install_done_title"), tr("log.system_done"))
-            else:
-                self._log(tr("log.system_failed"), "error")
-                messagebox.showerror(
-                    tr("msg.failed_title"),
-                    tr("msg.failed", code=code),
-                )
-                self.refresh()
-            return
-
         if code != 0:
             self._log(tr("msg.failed", code=code), "error")
             messagebox.showerror(tr("msg.failed_title"), tr("msg.failed", code=code))
@@ -781,9 +741,6 @@ class InstallerApp:
         self.log_text.configure(state="disabled")
 
     # ------------------------------------------------------------------ misc
-    def _manual_command(self, packages: list[str]) -> str:
-        return manual_install_command(packages)
-
     def _on_close(self) -> None:
         if self._busy:
             if not messagebox.askyesno(tr("msg.close_busy_title"), tr("msg.close_busy")):
@@ -794,17 +751,35 @@ class InstallerApp:
         self.root.mainloop()
 
 
+def _has_display() -> bool:
+    if sys.platform.startswith(("linux", "freebsd", "openbsd", "netbsd", "dragonfly")):
+        return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if "--detect" in args:
         print(detect_json())
         return 0
-    if "--help" in args or "-h" in args:
-        print("Kullanım: python3 install_gui.py [--detect]")
-        print("  --detect   Ortam denetimini JSON olarak yazdır ve çık.")
+    if "--version" in args or "-V" in args:
+        print(VERSION)
         return 0
-    app = InstallerApp()
-    app.run()
+    if "--help" in args or "-h" in args:
+        print(tr("cli.usage"))
+        print(tr("cli.help.detect"))
+        print(tr("cli.help.version"))
+        return 0
+    if not _has_display():
+        print(tr("cli.no_display"), file=sys.stderr)
+        return 1
+    try:
+        _load_gui()
+        app = InstallerApp()
+        app.run()
+    except Exception as exc:
+        print(tr("cli.gui_error", error=exc), file=sys.stderr)
+        return 1
     return 0
 
 
