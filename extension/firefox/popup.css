@@ -403,4 +403,4 @@ footer {
 }
 
 .token-row input:focus { border-color: var(--accent); }
-.token-toggle { flex: 0 0 auto; white-space: nowrap; }
+.token-toggle, .token-save { flex: 0 0 auto; white-space: nowrap; }

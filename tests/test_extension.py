@@ -451,6 +451,149 @@ assert(fetchCalls.some((call) => call.url.includes('/api/captures')), 'autoSend 
             )
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
 
+    def test_download_feedback_and_pairing_contract(self):
+        for browser in ("chrome", "firefox"):
+            base = EXT / browser
+            html = (base / "popup.html").read_text(encoding="utf-8")
+            popup = (base / "popup.js").read_text(encoding="utf-8")
+            background = (base / "background.js").read_text(encoding="utf-8")
+            content = (base / "content.js").read_text(encoding="utf-8")
+            with self.subTest(browser=browser):
+                self.assertIn('id="saveToken"', html)
+                self.assertIn("Kaydet</button>", html)
+                self.assertIn("async function applyTokenInput", popup)
+                self.assertIn("saveTokenButton.addEventListener", popup)
+                self.assertIn("Abrek Download uygulamasına ulaşılamadı", popup)
+                self.assertIn("needsPairing: status === 403", background)
+                self.assertIn("error.status = response.status", background)
+                self.assertIn("data && data.error ? String(data.error) : ''", popup)
+                self.assertIn("function requestDownload(url, quality, kind)", content)
+                self.assertEqual(content.count("requestDownload("), 3)
+                self.assertIn("resp.needsPairing", content)
+                self.assertIn("Abrek Download: İndirme kuyruğuna eklendi.", content)
+                self.assertIn("Abrek Download’a gönderilemedi", content)
+                self.assertIn("Abrek Download’a ulaşılamadı. Uygulama açık mı?", content)
+                self.assertIn("eşleştirmesi gerekli", content)
+                # İndir düğmeleri artık yanıtı sessizce yutmuyor.
+                self.assertNotIn(
+                    "type: 'download-url', url: first.url, quality, kind: first.kind || 'direct' }).catch(() => {})",
+                    content,
+                )
+                self.assertNotIn(
+                    "type: 'download-url', url: item.url, quality, kind: item.kind || 'direct' }).catch(() => {})",
+                    content,
+                )
+
+    @unittest.skipUnless(shutil.which("deno"), "Deno yok")
+    def test_deno_download_url_reports_pairing_and_errors(self):
+        background = (EXT / "chrome" / "background.js").read_text(encoding="utf-8")
+        harness = r"""
+let messageListener = null;
+const store = {
+  settings: { autoSend: true, quality: 'best', apiToken: 'bad-token' },
+  'tab:5': {
+    pageUrl: 'https://film.test/watch',
+    pageTitle: 'Film',
+    items: [{
+      url: 'https://cdn.test/v.mp4',
+      kind: 'direct',
+      title: 'Film',
+      pageUrl: 'https://film.test/watch',
+      referer: 'https://film.test/watch',
+      contentType: 'video/mp4',
+      size: 12345,
+    }],
+  },
+};
+const fetchCalls = [];
+globalThis.fetch = async (url, options = {}) => {
+  fetchCalls.push({ url: String(url), options });
+  if (String(url).includes('/api/health')) {
+    return { ok: true, status: 200, json: async () => ({ token_required: true, token_ok: true, capture_paused: false }) };
+  }
+  if (String(url).includes('/api/captures')) {
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }
+  if (String(url).includes('/api/download')) {
+    return { ok: false, status: 403, json: async () => ({ ok: false, error: 'Geçersiz veya eksik erişim tokeni.' }) };
+  }
+  return { ok: false, status: 404, json: async () => ({}) };
+};
+function clone(value) { return value === undefined ? undefined : JSON.parse(JSON.stringify(value)); }
+globalThis.browser = {
+  runtime: {
+    lastError: null,
+    onMessage: { addListener(fn) { messageListener = fn; } },
+    onInstalled: { addListener() {} },
+    onStartup: { addListener() {} },
+    sendMessage() { return Promise.resolve(); },
+  },
+  storage: {
+    local: {
+      async get(keys) {
+        if (typeof keys === 'string') return { [keys]: clone(store[keys]) };
+        const out = {};
+        for (const key of keys || []) out[key] = clone(store[key]);
+        return out;
+      },
+      async set(values) { Object.assign(store, clone(values)); },
+      async remove(key) { delete store[key]; },
+    },
+    onChanged: { addListener() {} },
+  },
+  tabs: {
+    async get(tabId) { return { id: tabId, url: 'https://film.test/watch', title: 'Film' }; },
+    onRemoved: { addListener() {} },
+    onUpdated: { addListener() {} },
+  },
+  webRequest: {
+    onBeforeRequest: { addListener() {} },
+    onHeadersReceived: { addListener() {} },
+  },
+  action: { async setBadgeText() {}, async setBadgeBackgroundColor() {} },
+  alarms: { create() {}, onAlarm: { addListener() {} } },
+};
+"""
+        checks = r"""
+function assert(condition, message) {
+  if (!condition) { console.error(message); Deno.exit(1); }
+}
+await new Promise((resolve) => setTimeout(resolve, 50));
+assert(typeof messageListener === 'function', 'message listener missing');
+fetchCalls.length = 0;
+const response = await new Promise((resolve) => {
+  const keepOpen = messageListener(
+    { type: 'download-url', url: 'https://cdn.test/v.mp4', quality: '1080' },
+    { tab: { id: 5, url: 'https://film.test/watch', title: 'Film' } },
+    resolve,
+  );
+  assert(keepOpen === true, 'download-url listener must keep channel open');
+});
+assert(response.ok === false, '403 reported as success');
+assert(response.status === 403, 'status missing');
+assert(response.needsPairing === true, 'needsPairing missing');
+assert(response.error.includes('erişim tokeni'), 'server error detail missing');
+const download = fetchCalls.find((call) => call.url.includes('/api/download'));
+assert(download, 'download request not sent');
+assert(download.options.headers['X-Abrek-Token'] === 'bad-token', 'token header missing');
+const body = JSON.parse(download.options.body);
+assert(body.quality === '1080', 'quality missing');
+assert(body.page_url === 'https://film.test/watch', 'page_url missing');
+assert(body.kind === 'direct', 'kind missing');
+"""
+        script = harness + "\n" + background + "\n" + checks
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "harness.js"
+            path.write_text(script, encoding="utf-8")
+            result = subprocess.run(
+                [shutil.which("deno"), "run", "--quiet", str(path)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
     def test_dist_xpi_matches_firefox_extension_sources(self):
         xpi = ROOT / "dist" / "Abrek-Download-firefox.xpi"
         if not xpi.is_file():

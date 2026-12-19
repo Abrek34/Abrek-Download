@@ -50,7 +50,14 @@ async function fetchJson(url, options = {}) {
       credentials: 'omit',
     });
     if (!response.ok) {
-      const error = new Error(`HTTP ${response.status}`);
+      let detail = '';
+      try {
+        const data = await response.json();
+        detail = data && data.error ? String(data.error) : '';
+      } catch {
+        // Gövde JSON değilse durum koduyla yetin.
+      }
+      const error = new Error(detail || `HTTP ${response.status}`);
       error.status = response.status;
       throw error;
     }
@@ -247,7 +254,17 @@ function reportApiError(error, fallbackMessage) {
     setStatus('warn', 'Eşleştirme gerekli');
     setPairingAttention(true);
     if (el('apiToken')) el('apiToken').focus();
-    toast('Eşleştirme gerekli: Ayarlar’daki erişim anahtarını eklentiye yapıştırıp tekrar deneyin.', true);
+    const card = el('securityCard');
+    if (card && card.scrollIntoView) {
+      try {
+        card.scrollIntoView({ block: 'nearest' });
+      } catch {}
+    }
+    toast('Eşleştirme gerekli: Ayarlar’daki erişim anahtarını eklentiye yapıştırıp Kaydet’e basın.', true);
+    return;
+  }
+  if (error && Number.isInteger(error.status)) {
+    toast(error.message || fallbackMessage, true);
     return;
   }
   state.online = false;
@@ -300,6 +317,8 @@ function notifyBackground(message) {
   }
 }
 
+let pairingHintShown = false;
+
 async function checkHealth() {
   try {
     const health = await fetchJson(`${API}/api/health`);
@@ -308,15 +327,27 @@ async function checkHealth() {
     setPairingAttention(needsPairing);
     if (needsPairing) {
       setStatus('warn', state.settings.apiToken ? 'Anahtar geçersiz' : 'Eşleştirme gerekli');
-    } else {
-      setStatus('online', `Bağlı · v${health.version || ''}`.trim());
+      if (!pairingHintShown) {
+        pairingHintShown = true;
+        const card = el('securityCard');
+        if (card && card.scrollIntoView) {
+          try {
+            card.scrollIntoView({ block: 'nearest' });
+          } catch {}
+        }
+      }
+      updateButtons();
+      return false;
     }
+    pairingHintShown = false;
+    setStatus('online', `Bağlı · v${health.version || ''}`.trim());
   } catch {
     state.online = false;
     setPairingAttention(false);
     setStatus('offline', 'Uygulama kapalı');
   }
   updateButtons();
+  return state.online;
 }
 
 function createButton(label, className, action, handler) {
@@ -425,7 +456,10 @@ function render() {
 
   el('quality').value = state.settings.quality || 'best';
   el('autoSend').checked = state.settings.autoSend !== false;
-  if (el('apiToken')) el('apiToken').value = state.settings.apiToken || '';
+  const tokenField = el('apiToken');
+  if (tokenField && document.activeElement !== tokenField) {
+    tokenField.value = state.settings.apiToken || '';
+  }
   updateButtons();
 }
 
@@ -616,11 +650,53 @@ el('autoSend').addEventListener('change', async (event) => {
   }
 });
 
-el('apiToken').addEventListener('change', async (event) => {
-  state.settings.apiToken = event.target.value.trim();
+const tokenInput = el('apiToken');
+let tokenHealthTimer = null;
+
+async function applyTokenInput(showFeedback = false) {
+  if (!tokenInput) return;
+  clearTimeout(tokenHealthTimer);
+  const value = tokenInput.value.trim();
+  state.settings.apiToken = value;
   await saveSettings();
-  checkHealth();
-});
+  const ok = await checkHealth();
+  if (!showFeedback) return;
+  if (!value) {
+    toast('Erişim anahtarı temizlendi.', true);
+  } else if (ok) {
+    toast('Eşleştirme tamamlandı. Artık indirebilirsiniz.');
+  } else if (!state.online) {
+    toast('Abrek Download uygulamasına ulaşılamadı. Uygulama açık mı?', true);
+  } else {
+    toast('Anahtar geçersiz. Ayarlar → Erişim anahtarı’nı kopyalayıp yapıştırdığınızdan emin olun.', true);
+  }
+}
+
+if (tokenInput) {
+  tokenInput.addEventListener('input', () => {
+    state.settings.apiToken = tokenInput.value.trim();
+    clearTimeout(tokenHealthTimer);
+    tokenHealthTimer = setTimeout(() => {
+      saveSettings().then(() => checkHealth()).catch(() => {});
+    }, 350);
+  });
+  tokenInput.addEventListener('change', () => {
+    applyTokenInput(false).catch(() => {});
+  });
+  tokenInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      applyTokenInput(true).catch(() => {});
+    }
+  });
+}
+
+const saveTokenButton = el('saveToken');
+if (saveTokenButton) {
+  saveTokenButton.addEventListener('click', () => {
+    applyTokenInput(true).catch(() => {});
+  });
+}
 
 const tokenToggle = el('toggleToken');
 if (tokenToggle) {
@@ -654,7 +730,11 @@ ext.storage.onChanged.addListener((changes, area) => {
     render();
   }
   if (changes.settings) {
-    state.settings = Object.assign({ autoSend: true, quality: 'best', apiToken: '' }, changes.settings.newValue || {});
+    const next = Object.assign({ autoSend: true, quality: 'best', apiToken: '' }, changes.settings.newValue || {});
+    if (tokenInput && document.activeElement === tokenInput) {
+      next.apiToken = state.settings.apiToken;
+    }
+    state.settings = next;
     render();
   }
 });

@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -32,7 +33,7 @@ import zipfile
 from pathlib import Path
 from typing import Callable
 
-from .config import LOG_DIR, PROJECT_DIR, STATE_DIR
+from .config import LOG_DIR, PROJECT_DIR, STATE_DIR, normalize_api_token
 from .i18n import current_language, t
 
 log = logging.getLogger("videoavci.firefox_ready")
@@ -74,6 +75,22 @@ ADBLOCK_EXTENSION_SPECS = (
 
 ProgressCallback = Callable[[str], None]
 _LAUNCH_LOCK = threading.Lock()
+EXTENSION_HOST_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+_PAIR_EXTENSION_SCRIPT = (
+    "const done = arguments[arguments.length - 1];"
+    "const token = arguments[0];"
+    "if (typeof browser === 'undefined' || !browser.storage || !browser.storage.local) {"
+    "  done({ok: false, error: 'storage yok'});"
+    "  return;"
+    "}"
+    "browser.storage.local.get('settings').then((data) => {"
+    "  const settings = Object.assign({autoSend: true, quality: 'best'}, (data && data.settings) || {});"
+    "  settings.apiToken = String(token || '');"
+    "  return browser.storage.local.set({settings});"
+    "}).then(() => done({ok: true}), (error) => done({ok: false, error: String(error)}));"
+)
 
 
 def _notify(progress: ProgressCallback | None, message: str) -> None:
@@ -656,6 +673,162 @@ def _http_json(
         ) from exc
 
 
+def _extension_popup_url(
+    port: int,
+    session_id: str,
+    addon: str,
+    *,
+    timeout: float = 30.0,
+) -> str:
+    """Geçici eklentinin moz-extension sayfa adresini döndürür."""
+    try:
+        _http_json(
+            "POST",
+            port,
+            f"/session/{session_id}/moz/context",
+            {"context": "chrome"},
+            timeout=timeout,
+        )
+        result = _http_json(
+            "POST",
+            port,
+            f"/session/{session_id}/execute/sync",
+            {
+                "script": (
+                    "const id = arguments[0];"
+                    "const policy = typeof WebExtensionPolicy !== 'undefined'"
+                    "  ? WebExtensionPolicy.getByID(id) : null;"
+                    "return policy && policy.mozExtensionHostname"
+                    "  ? String(policy.mozExtensionHostname) : '';"
+                ),
+                "args": [addon],
+            },
+            timeout=timeout,
+        )
+    finally:
+        try:
+            _http_json(
+                "POST",
+                port,
+                f"/session/{session_id}/moz/context",
+                {"context": "content"},
+                timeout=timeout,
+            )
+        except Exception:
+            pass
+    host = str(result.get("value") or "").strip()
+    if not EXTENSION_HOST_RE.fullmatch(host):
+        return ""
+    return f"moz-extension://{host}/popup.html"
+
+
+def _pair_extension_token(
+    port: int,
+    session_id: str,
+    addon: str,
+    token: str,
+    *,
+    timeout: float = 30.0,
+) -> bool:
+    """Geçici Firefox eklentisinin erişim anahtarını uygulama anahtarıyla eşler.
+
+    Eşleştirme, kullanıcının açık sekmesini geçici olarak eklenti sayfasına
+    yönlendirmemek için ayrı bir sekmede yapılır; sekme işlem sonunda
+    kapatılır ve önceki pencereye geri dönülür.
+    """
+    popup_url = _extension_popup_url(port, session_id, addon, timeout=timeout)
+    if not popup_url:
+        return False
+    original_handle = ""
+    new_handle = ""
+    switched = False
+    try:
+        window = _http_json(
+            "GET", port, f"/session/{session_id}/window", timeout=timeout
+        )
+        original_handle = str(window.get("value") or "")
+        created = _http_json(
+            "POST",
+            port,
+            f"/session/{session_id}/window/new",
+            {"type": "tab"},
+            timeout=timeout,
+        )
+        created_value = created.get("value")
+        if isinstance(created_value, dict):
+            new_handle = str(created_value.get("handle") or "")
+        elif isinstance(created_value, str):
+            new_handle = created_value
+        if not new_handle:
+            raise RuntimeError("Eklenti eşleştirme sekmesi açılamadı")
+        _http_json(
+            "POST",
+            port,
+            f"/session/{session_id}/window",
+            {"handle": new_handle},
+            timeout=timeout,
+        )
+        switched = True
+        _http_json(
+            "POST",
+            port,
+            f"/session/{session_id}/url",
+            {"url": popup_url},
+            timeout=timeout,
+        )
+        result = _http_json(
+            "POST",
+            port,
+            f"/session/{session_id}/execute/async",
+            {"script": _PAIR_EXTENSION_SCRIPT, "args": [token]},
+            timeout=timeout,
+        )
+        payload = result.get("value")
+        return bool(isinstance(payload, dict) and payload.get("ok"))
+    finally:
+        if switched and new_handle:
+            try:
+                _http_json(
+                    "DELETE",
+                    port,
+                    f"/session/{session_id}/window",
+                    timeout=min(timeout, 10.0),
+                )
+            except Exception:
+                pass
+        if switched and original_handle and original_handle != new_handle:
+            try:
+                _http_json(
+                    "POST",
+                    port,
+                    f"/session/{session_id}/window",
+                    {"handle": original_handle},
+                    timeout=timeout,
+                )
+            except Exception:
+                pass
+
+
+def _pair_extension_token_safe(
+    port: int,
+    session_id: str,
+    addon: str,
+    api_token: str,
+) -> bool:
+    """Geçerli token varsa eklentiyi eşleştirir; hata tarayıcıyı engellemez."""
+    token = normalize_api_token(api_token)
+    if not token or not addon or not port or not session_id:
+        return False
+    try:
+        paired = _pair_extension_token(port, session_id, addon, token)
+    except Exception as exc:
+        log.warning("Eklenti erişim anahtarı otomatik eşleştirilemedi: %s", exc)
+        return False
+    if not paired:
+        log.warning("Eklenti erişim anahtarı otomatik eşleştirilemedi")
+    return paired
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -827,6 +1000,7 @@ def launch_firefox_ready(
     progress: ProgressCallback | None = None,
     home_url: str = "about:newtab",
     project_dir: Path = PROJECT_DIR,
+    api_token: str = "",
 ) -> str:
     """Firefox'u eklenti yüklenmiş olarak açar.
 
@@ -844,13 +1018,20 @@ def launch_firefox_ready(
         existing = _focus_existing(state)
         if existing:
             recorded = _recorded_blocker_ids(state)
+            existing_port = int(state.get("port") or 0)
+            existing_session = str(state.get("session_id") or "")
+            existing_addon = str(state.get("addon") or "")
+            # Önceki sürümden açık kalan veya token'ı değişmiş oturumu da
+            # eşleştir; aksi halde eklenti 403 alıp sessizce başarısız olur.
+            if existing_addon:
+                _pair_extension_token_safe(
+                    existing_port, existing_session, existing_addon, api_token
+                )
             if not _missing_blocker_specs(recorded):
                 _notify(progress, t("firefox.launch.already_open"))
                 return existing
             # Önceki sürümden kalan veya eksiği bulunan açık oturuma eksik
             # reklam engelleyicilerini kurmayı dene; tarayıcıyı kapatma.
-            existing_port = int(state.get("port") or 0)
-            existing_session = str(state.get("session_id") or "")
             if existing_port and existing_session:
                 blocker_ids = _install_missing_blockers(
                     existing_port,
@@ -948,6 +1129,8 @@ def launch_firefox_ready(
             port, session_id, [], progress=progress
         )
 
+        _pair_extension_token_safe(port, session_id, addon, api_token)
+
         try:
             _http_json(
                 "POST",
@@ -1017,8 +1200,17 @@ def main() -> int:
         print(t("firefox.cli.geckodriver_ready", path=path), flush=True)
         return 0
 
+    api_token = ""
     try:
-        addon = launch_firefox_ready(report, home_url=args.url)
+        from .config import Config
+
+        api_token = str(Config().get("api_token", "") or "")
+    except Exception:
+        api_token = ""
+    try:
+        addon = launch_firefox_ready(
+            report, home_url=args.url, api_token=api_token
+        )
     except Exception as exc:
         print(t("firefox.cli.error", error=exc), flush=True)
         return 1

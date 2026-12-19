@@ -948,5 +948,307 @@ class FirefoxReadyLaunchTests(unittest.TestCase):
         )
 
 
+class FirefoxReadyPairingTests(unittest.TestCase):
+    TOKEN = "A" * 32
+
+    def test_pair_extension_token_uses_temporary_tab_and_restores_window(self):
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_http(method, port, path, payload=None, timeout=30.0):
+            calls.append((method, path, payload))
+            if path.endswith("/moz/context"):
+                return {"value": None}
+            if path.endswith("/execute/sync"):
+                return {"value": "11111111-2222-3333-4444-555555555555"}
+            if method == "GET" and path.endswith("/window"):
+                return {"value": "original-handle"}
+            if path.endswith("/window/new"):
+                return {"value": {"handle": "pair-handle", "type": "tab"}}
+            if path.endswith("/execute/async"):
+                return {"value": {"ok": True}}
+            return {"value": None}
+
+        with mock.patch.object(fr, "_http_json", side_effect=fake_http):
+            paired = fr._pair_extension_token(
+                4567, "sid-pair", "videoavci@local", self.TOKEN
+            )
+
+        self.assertTrue(paired)
+        paths = [(method, path) for method, path, _payload in calls]
+        self.assertIn(("POST", "/session/sid-pair/moz/context"), paths)
+        # Eklenti sayfası ayrı sekmede açılır, kullanıcının sekmesi değişmez.
+        self.assertEqual(
+            [payload for method, path, payload in calls if path.endswith("/moz/context")],
+            [{"context": "chrome"}, {"context": "content"}],
+        )
+        new_index = next(
+            i for i, (method, path) in enumerate(paths)
+            if method == "POST" and path.endswith("/window/new")
+        )
+        switch_new_index = next(
+            i
+            for i, (method, path, payload) in enumerate(calls)
+            if method == "POST"
+            and path.endswith("/window")
+            and payload == {"handle": "pair-handle"}
+        )
+        self.assertGreater(switch_new_index, new_index)
+        self.assertTrue(
+            any(
+                method == "POST"
+                and path.endswith("/url")
+                and payload
+                == {
+                    "url": "moz-extension://11111111-2222-3333-4444-555555555555/popup.html"
+                }
+                for method, path, payload in calls
+            )
+        )
+        async_calls = [
+            payload for method, path, payload in calls
+            if method == "POST" and path.endswith("/execute/async")
+        ]
+        self.assertEqual(
+            async_calls,
+            [{"script": fr._PAIR_EXTENSION_SCRIPT, "args": [self.TOKEN]}],
+        )
+        delete_index = next(
+            i for i, (method, path) in enumerate(paths)
+            if method == "DELETE" and path.endswith("/window")
+        )
+        restore_index = next(
+            i
+            for i, (method, path, payload) in enumerate(calls)
+            if method == "POST"
+            and path.endswith("/window")
+            and payload == {"handle": "original-handle"}
+        )
+        self.assertLess(delete_index, restore_index)
+
+    def test_pair_extension_token_closes_tab_and_restores_on_failure(self):
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_http(method, port, path, payload=None, timeout=30.0):
+            calls.append((method, path, payload))
+            if path.endswith("/moz/context"):
+                return {"value": None}
+            if path.endswith("/execute/sync"):
+                return {"value": "11111111-2222-3333-4444-555555555555"}
+            if method == "GET" and path.endswith("/window"):
+                return {"value": "original-handle"}
+            if path.endswith("/window/new"):
+                return {"value": {"handle": "pair-handle", "type": "tab"}}
+            if path.endswith("/execute/async"):
+                raise RuntimeError("eşleştirme betiği başarısız")
+            return {"value": None}
+
+        with mock.patch.object(fr, "_http_json", side_effect=fake_http):
+            with self.assertRaises(RuntimeError):
+                fr._pair_extension_token(
+                    4567, "sid-fail", "videoavci@local", self.TOKEN
+                )
+
+        self.assertTrue(
+            any(
+                method == "DELETE" and path == "/session/sid-fail/window"
+                for method, path, _payload in calls
+            )
+        )
+        self.assertTrue(
+            any(
+                method == "POST"
+                and path == "/session/sid-fail/window"
+                and payload == {"handle": "original-handle"}
+                for method, path, payload in calls
+            )
+        )
+
+    def test_pair_extension_token_does_not_close_tab_if_switch_fails(self):
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_http(method, port, path, payload=None, timeout=30.0):
+            calls.append((method, path, payload))
+            if path.endswith("/moz/context"):
+                return {"value": None}
+            if path.endswith("/execute/sync"):
+                return {"value": "11111111-2222-3333-4444-555555555555"}
+            if method == "GET" and path.endswith("/window"):
+                return {"value": "original-handle"}
+            if path.endswith("/window/new"):
+                return {"value": {"handle": "pair-handle", "type": "tab"}}
+            if method == "POST" and path.endswith("/window"):
+                raise RuntimeError("sekme değiştirilemedi")
+            return {"value": None}
+
+        with mock.patch.object(fr, "_http_json", side_effect=fake_http):
+            with self.assertRaises(RuntimeError):
+                fr._pair_extension_token(
+                    4567, "sid-switch", "videoavci@local", self.TOKEN
+                )
+
+        self.assertFalse(
+            any(method == "DELETE" for method, _path, _payload in calls),
+            "aktif sekme yanlışlıkla kapatılmamalı",
+        )
+
+    def test_pair_extension_token_safe_validates_and_redacts_logs(self):
+        with mock.patch.object(fr, "_pair_extension_token") as pair:
+            self.assertFalse(
+                fr._pair_extension_token_safe(4567, "sid", "addon@test", "")
+            )
+            self.assertFalse(
+                fr._pair_extension_token_safe(
+                    4567, "sid", "addon@test", "kisa"
+                )
+            )
+            pair.assert_not_called()
+
+        with mock.patch.object(
+            fr, "_pair_extension_token", side_effect=RuntimeError("bağlantı hatası")
+        ):
+            with self.assertLogs("videoavci.firefox_ready", level="WARNING") as logs:
+                self.assertFalse(
+                    fr._pair_extension_token_safe(
+                        4567, "sid", "addon@test", self.TOKEN
+                    )
+                )
+        self.assertNotIn(self.TOKEN, "\n".join(logs.output))
+
+    def test_launch_pairs_extension_token_without_saving_it(self):
+        class FakeProcess:
+            pid = 424250
+
+            def poll(self):
+                return None
+
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_http(method, port, path, payload=None, timeout=30.0):
+            calls.append((method, path, payload))
+            if path == "/status":
+                return {"value": {"ready": True}}
+            if path == "/session":
+                return {"value": {"sessionId": "sid-pairlaunch"}}
+            if path.endswith("/moz/addon/install"):
+                return {"value": "videoavci@local"}
+            if path.endswith("/moz/context"):
+                return {"value": None}
+            if path.endswith("/execute/sync"):
+                return {"value": "11111111-2222-3333-4444-555555555555"}
+            if method == "GET" and path.endswith("/window"):
+                return {"value": "original-handle"}
+            if path.endswith("/window/new"):
+                return {"value": {"handle": "pair-handle", "type": "tab"}}
+            if path.endswith("/execute/async"):
+                return {"value": {"ok": True}}
+            return {"value": None}
+
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(fr, "READY_LOG", root_path / "firefox-ready.log"))
+                stack.enter_context(mock.patch.object(fr, "READY_STATE", root_path / "firefox-ready.json"))
+                stack.enter_context(mock.patch.object(fr, "GECKODRIVER_DIR", root_path / "bin"))
+                stack.enter_context(mock.patch.object(fr, "_load_state", return_value={}))
+                stack.enter_context(mock.patch.object(fr, "_focus_existing", return_value=""))
+                stack.enter_context(mock.patch.object(fr, "find_firefox", return_value="/usr/bin/firefox"))
+                stack.enter_context(mock.patch.object(fr, "ensure_geckodriver", return_value="/tmp/geckodriver"))
+                stack.enter_context(mock.patch.object(fr, "build_xpi", return_value=root_path / "test.xpi"))
+                stack.enter_context(mock.patch.object(fr, "ensure_adblock_xpis", return_value=[]))
+                stack.enter_context(mock.patch.object(fr, "_free_port", return_value=4568))
+                stack.enter_context(mock.patch.object(fr.subprocess, "Popen", return_value=FakeProcess()))
+                stack.enter_context(mock.patch.object(fr, "_http_json", side_effect=fake_http))
+                stack.enter_context(mock.patch.object(fr, "_state_dirs"))
+                stack.enter_context(mock.patch.object(fr, "_rotate_log"))
+                stack.enter_context(mock.patch.object(fr, "_watch_browser_process"))
+                save_state = stack.enter_context(mock.patch.object(fr, "_save_state"))
+                addon = fr.launch_firefox_ready(
+                    project_dir=root_path, api_token=self.TOKEN
+                )
+
+        self.assertEqual(addon, "videoavci@local")
+        async_calls = [
+            payload for method, path, payload in calls
+            if method == "POST" and path.endswith("/execute/async")
+        ]
+        self.assertEqual(
+            async_calls,
+            [{"script": fr._PAIR_EXTENSION_SCRIPT, "args": [self.TOKEN]}],
+        )
+        saved = save_state.call_args.args[0]
+        self.assertNotIn(self.TOKEN, json.dumps(saved))
+        urls = [
+            payload["url"] for method, path, payload in calls
+            if method == "POST" and path.endswith("/url") and payload
+        ]
+        self.assertEqual(
+            urls,
+            [
+                "moz-extension://11111111-2222-3333-4444-555555555555/popup.html",
+                "about:newtab",
+            ],
+        )
+
+    def test_existing_session_is_paired_before_returning(self):
+        ub_spec, adguard_spec = fr.ADBLOCK_EXTENSION_SPECS
+        state = {
+            "pid": os.getpid(),
+            "port": 4444,
+            "session_id": "sid-11",
+            "addon": "videoavci@local",
+            "blockers": [ub_spec["id"], adguard_spec["id"]],
+        }
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(fr, "_load_state", return_value=state))
+                stack.enter_context(mock.patch.object(fr, "_focus_existing", return_value="videoavci@local"))
+                pair = stack.enter_context(
+                    mock.patch.object(fr, "_pair_extension_token", return_value=True)
+                )
+                stack.enter_context(mock.patch.object(fr, "ensure_adblock_xpis"))
+                stack.enter_context(mock.patch.object(fr, "ensure_geckodriver"))
+                stack.enter_context(mock.patch.object(fr.subprocess, "Popen"))
+                save_state = stack.enter_context(mock.patch.object(fr, "_save_state"))
+                addon = fr.launch_firefox_ready(
+                    project_dir=root_path, api_token=self.TOKEN
+                )
+        self.assertEqual(addon, "videoavci@local")
+        pair.assert_called_once_with(
+            4444, "sid-11", "videoavci@local", self.TOKEN
+        )
+        save_state.assert_not_called()
+
+    def test_existing_session_pairing_failure_does_not_block_focus(self):
+        ub_spec, adguard_spec = fr.ADBLOCK_EXTENSION_SPECS
+        state = {
+            "pid": os.getpid(),
+            "port": 4444,
+            "session_id": "sid-12",
+            "addon": "videoavci@local",
+            "blockers": [ub_spec["id"], adguard_spec["id"]],
+        }
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(fr, "_load_state", return_value=state))
+                stack.enter_context(mock.patch.object(fr, "_focus_existing", return_value="videoavci@local"))
+                stack.enter_context(
+                    mock.patch.object(
+                        fr, "_pair_extension_token", side_effect=RuntimeError("geçici hata")
+                    )
+                )
+                stack.enter_context(mock.patch.object(fr, "ensure_adblock_xpis"))
+                stack.enter_context(mock.patch.object(fr, "ensure_geckodriver"))
+                stack.enter_context(mock.patch.object(fr.subprocess, "Popen"))
+                stack.enter_context(mock.patch.object(fr, "_save_state"))
+                with self.assertLogs("videoavci.firefox_ready", level="WARNING") as logs:
+                    addon = fr.launch_firefox_ready(
+                        project_dir=root_path, api_token=self.TOKEN
+                    )
+        self.assertEqual(addon, "videoavci@local")
+        self.assertNotIn(self.TOKEN, "\n".join(logs.output))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -350,9 +350,19 @@ class ExtensionPage(tk.Frame):
         def report(message: str) -> None:
             self.app.post(lambda value=message: self._set_firefox_ready_status(value))
 
+        api_token = ""
+        try:
+            config = getattr(self.app, "config", None)
+            if config is not None and hasattr(config, "get"):
+                api_token = str(config.get("api_token", "") or "")
+        except Exception:
+            api_token = ""
+
         def worker() -> None:
             try:
-                addon = launch_firefox_ready(progress=report)
+                addon = launch_firefox_ready(
+                    progress=report, api_token=api_token
+                )
                 self.app.post(lambda: self._finish_firefox_ready(True, addon))
             except Exception as exc:
                 self.app.post(lambda error=str(exc): self._finish_firefox_ready(False, error))

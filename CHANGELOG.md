@@ -1,5 +1,32 @@
 # Sürüm Notları
 
+## 1.19.1 — 2026-12-19
+
+### Firefox eklentisi eşleştirme ve indirme geri bildirimi düzeltmeleri
+
+- **Kök neden:** 1.19.0'da yerel API token zorunlu oldu; “Firefox'u hazır aç”
+  geçici profille yeni eklenti kurduğunda eklentinin `storage.local` ayarlarında
+  `apiToken` yoktu. Eklentinin tüm API istekleri 403 alıyor, sayfa üstündeki
+  indirme düğmeleri de yanıtı sessizce yuttuğu için kullanıcı hiçbir tepki
+  görmüyordu.
+- **Otomatik eşleştirme:** `launch_firefox_ready` artık geçerli API token'ı
+  yeni açılan Firefox'un geçici eklentisine WebDriver üzerinden yazar. İşlem
+  kullanıcının sekmesini değiştirmemek için ayrı bir sekmede yapılır ve sekme
+  kapanır; zaten açık bir Firefox oturumu varsa (“hazır aç”) eşleştirme orada
+  da yenilenir. Token günlüklere veya `firefox-ready.json` durumuna yazılmaz.
+- **Eklenti arayüzü:** Ayarlar’dan kopyalanan erişim anahtarı için ayrı
+  “Kaydet” düğmesi ve Enter desteği eklendi; anahtar girerken sayfa sürekli
+  yeniden çizilmez, odak kaybı olmaz. Sağlık denetimi “Eşleştirme gerekli”,
+  “Anahtar geçersiz” ve “Uygulama kapalı” durumlarını ayırır; 403 dışındaki
+  sunucu hatalarında ayrıntı gösterilir.
+- **Sayfa içi geri bildirim:** Sayfadaki “Videoyu indir”/“İndir” düğmeleri
+  artık kuyruğa ekleme, zaten kuyrukta olma, eşleştirme gerekli ve ulaşılamadı
+  sonuçlarını toast ile bildirir; hata yanıtını sessizce yutmaz.
+- **Sürüm ve paket:** Chrome/Firefox eklentileri 1.2.5 sürümüne yükseltildi,
+  `dist/Abrek-Download-firefox.xpi` yeniden üretildi. Yeni regresyon testleri
+  WebDriver eşleştirme akışını, sekme geri yüklemeyi, hata temizliğini ve
+  eklentinin 403/yanıt davranışını kapsar.
+
 ## 1.19.0 — 2026-12-19
 
 ### Denetim raporu düzeltmeleri: SSRF sınırı, güvenli başlık aktarımı ve tedarik zinciri

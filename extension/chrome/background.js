@@ -370,7 +370,18 @@ async function fetchJson(url, options = {}) {
       cache: 'no-store',
       credentials: 'omit',
     });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) {
+      let detail = '';
+      try {
+        const data = await response.json();
+        detail = data && data.error ? String(data.error) : '';
+      } catch {
+        // Gövde JSON değilse durum koduyla yetin.
+      }
+      const error = new Error(detail || `HTTP ${response.status}`);
+      error.status = response.status;
+      throw error;
+    }
     return await response.json();
   } finally {
     clearTimeout(timer);
@@ -768,7 +779,15 @@ ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
         body: JSON.stringify(body),
       });
       sendResponse({ ok: true, result });
-    })().catch((error) => sendResponse({ ok: false, error: String(error) }));
+    })().catch((error) => {
+      const status = error && Number.isInteger(error.status) ? error.status : 0;
+      sendResponse({
+        ok: false,
+        status,
+        needsPairing: status === 403,
+        error: error && error.message ? String(error.message) : String(error),
+      });
+    });
     return true;
   }
 

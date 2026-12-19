@@ -135,8 +135,48 @@
       .va-dl-menu button.va-primary:hover { background:linear-gradient(135deg,#5e97ff,#9a70f8); }
       .va-dl-menu button.va-mini { display:inline-block; width:auto; background:#20293a; border:1px solid #2c3648; padding:3px 8px; font-size:10px; }
       .va-dl-menu button.va-mini:hover { background:#2a3550; }
+      .va-dl-toast { position:fixed; right:14px; bottom:14px; z-index:2147483647; max-width:340px; background:#151a24; color:#edf1f8; border:1px solid #2c3648; border-radius:8px; padding:9px 12px; font:12px/1.45 system-ui,sans-serif; box-shadow:0 6px 18px rgba(0,0,0,.45); opacity:0; transform:translateY(8px); transition:opacity .18s, transform .18s; pointer-events:none; }
+      .va-dl-toast.show { opacity:1; transform:translateY(0); }
+      .va-dl-toast.error { background:#351c22; border-color:#65303a; color:#ffc2c9; }
     `;
     (document.head || document.documentElement).appendChild(style);
+  }
+
+  let toastTimer = null;
+  function showToast(message, error = false) {
+    ensureStyles();
+    let node = document.getElementById('va-dl-toast');
+    if (!node) {
+      node = document.createElement('div');
+      node.id = 'va-dl-toast';
+      document.body.appendChild(node);
+    }
+    node.className = `va-dl-toast show${error ? ' error' : ''}`;
+    node.textContent = message;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      node.className = 'va-dl-toast';
+    }, 5000);
+  }
+
+  function requestDownload(url, quality, kind) {
+    request({ type: 'download-url', url, quality, kind: kind || 'direct' }).then((resp) => {
+      if (resp && resp.ok) {
+        const duplicate = !!(resp.result && resp.result.duplicate);
+        showToast(duplicate
+          ? 'Abrek Download: Bu video zaten kuyrukta.'
+          : 'Abrek Download: İndirme kuyruğuna eklendi.');
+        return;
+      }
+      if (resp && resp.needsPairing) {
+        showToast('Abrek Download eşleştirmesi gerekli: araç çubuğundaki eklenti simgesine tıklayıp Ayarlar → Erişim anahtarı’nı Güvenlik alanına yapıştırın.', true);
+        return;
+      }
+      const detail = resp && resp.error ? ` (${resp.error})` : '';
+      showToast(`Abrek Download’a gönderilemedi${detail}.`, true);
+    }).catch(() => {
+      showToast('Abrek Download’a ulaşılamadı. Uygulama açık mı?', true);
+    });
   }
 
   function removeMenu() {
@@ -316,7 +356,7 @@
       primaryButton.addEventListener('click', () => {
         const quality = select.value;
         removeMenu();
-        request({ type: 'download-url', url: first.url, quality, kind: first.kind || 'direct' }).catch(() => {});
+        requestDownload(first.url, quality, first.kind || 'direct');
       });
       controls.append(select, primaryButton);
       menu.appendChild(controls);
@@ -351,7 +391,7 @@
           button.addEventListener('click', () => {
             const quality = select.value;
             removeMenu();
-            request({ type: 'download-url', url: item.url, quality, kind: item.kind || 'direct' }).catch(() => {});
+            requestDownload(item.url, quality, item.kind || 'direct');
           });
           row.append(name, button);
           more.appendChild(row);
