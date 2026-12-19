@@ -46,6 +46,7 @@ def make_manager(directory: str | Path):
         "auto_retry_limit": 0,
         "shutdown_on_finish": "none",
         "max_concurrent": 2,
+        "allow_local_network": True,
     }
     manager.config = SimpleNamespace(
         download_dir=Path(directory),
@@ -499,6 +500,152 @@ class FallbackPolicyTests(unittest.TestCase):
                     source_url=task.url,
                     source_audio_url="",
                 )
+
+
+class ManagerBlockedCandidateTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.manager = make_manager(self.tempdir.name)
+        values = {
+            "download_dir": self.tempdir.name,
+            "ssl_verify": True,
+            "proxy": "",
+            "cookies_file": "",
+            "cookies_browser": "none",
+            "auto_retry": False,
+            "auto_retry_limit": 0,
+            "shutdown_on_finish": "none",
+            "max_concurrent": 2,
+            "allow_local_network": False,
+        }
+        self.manager.config = SimpleNamespace(
+            download_dir=Path(self.tempdir.name),
+            get=lambda key, default=None: values.get(key, default),
+        )
+
+    def test_private_sniffed_candidates_are_skipped_without_network_attempt(self):
+        task = DownloadTask(
+            url="https://93.184.216.34/watch",
+            page_url="https://93.184.216.34/watch",
+            kind="page",
+            quality="best",
+        )
+        self.manager.tasks[task.id] = task
+        streams = [
+            SniffedStream("http://127.0.0.1/evil.m3u8", "hls", "", 130),
+            SniffedStream("https://10.0.0.7/evil.mpd", "dash", "", 130),
+            SniffedStream("http://192.168.1.8/evil.mp4", "direct", "video", 40),
+        ]
+        calls = []
+
+        def fake_run(task_id, task_arg, url, audio_url=""):
+            calls.append((url, audio_url))
+            raise FallbackError("ana adres olmadı")
+
+        with (
+            mock.patch("core.manager.FfmpegDownloader.available", return_value=True),
+            mock.patch.object(self.manager, "_run_ffmpeg_candidate", side_effect=fake_run),
+            mock.patch("core.manager.sniff_page", return_value=streams) as sniff,
+            mock.patch("core.manager.fetch_hls_candidates") as fetch_hls,
+            mock.patch("core.manager.fetch_dash_candidates") as fetch_dash,
+        ):
+            result = self.manager._recover_with_fallback(
+                task.id,
+                task,
+                PermanentDownloadError("hata"),
+                source_url=task.url,
+                source_audio_url="",
+            )
+        self.assertEqual(result, "")
+        self.assertEqual(calls, [("https://93.184.216.34/watch", "")])
+        sniff.assert_called_once()
+        fetch_hls.assert_not_called()
+        fetch_dash.assert_not_called()
+        self.assertIn("Güvenlik: yerel ağ adresi atlandı", task.log_tail)
+
+    def test_private_audio_url_in_hls_pair_is_not_passed_to_ffmpeg(self):
+        task = DownloadTask(
+            url="https://93.184.216.34/watch",
+            page_url="https://93.184.216.34/watch",
+            kind="page",
+            quality="best",
+        )
+        self.manager.tasks[task.id] = task
+        streams = [
+            SniffedStream("https://93.184.216.34/master.m3u8", "hls", "", 130)
+        ]
+        pairs = [
+            DownloadCandidate(
+                "https://93.184.216.34/video.m3u8",
+                "http://127.0.0.1/audio.m3u8",
+                "hls",
+            )
+        ]
+        calls = []
+
+        def fake_run(task_id, task_arg, url, audio_url=""):
+            calls.append((url, audio_url))
+            if len(calls) == 1:
+                raise FallbackError("ana adres olmadı")
+            return "/tmp/recovered.mp4"
+
+        with (
+            mock.patch("core.manager.FfmpegDownloader.available", return_value=True),
+            mock.patch.object(self.manager, "_run_ffmpeg_candidate", side_effect=fake_run),
+            mock.patch("core.manager.sniff_page", return_value=streams),
+            mock.patch("core.manager.fetch_hls_candidates", return_value=pairs),
+        ):
+            result = self.manager._recover_with_fallback(
+                task.id,
+                task,
+                PermanentDownloadError("hata"),
+                source_url=task.url,
+                source_audio_url="",
+            )
+        self.assertEqual(result, "/tmp/recovered.mp4")
+        self.assertEqual(
+            calls,
+            [
+                ("https://93.184.216.34/watch", ""),
+                ("https://93.184.216.34/video.m3u8", ""),
+            ],
+        )
+        self.assertIn("http://127.0.0.1/audio.m3u8", task.log_tail)
+        self.assertNotIn("http://127.0.0.1/audio.m3u8", str(calls))
+
+    def test_private_sniff_page_is_not_fetched(self):
+        task = DownloadTask(
+            url="https://93.184.216.34/primary.m3u8",
+            page_url="http://127.0.0.1/admin",
+            referer="",
+            kind="hls",
+            quality="best",
+        )
+        self.manager.tasks[task.id] = task
+        calls = []
+
+        def fake_run(task_id, task_arg, url, audio_url=""):
+            calls.append((url, audio_url))
+            raise FallbackError("ana adres olmadı")
+
+        with (
+            mock.patch("core.manager.FfmpegDownloader.available", return_value=True),
+            mock.patch.object(self.manager, "_run_ffmpeg_candidate", side_effect=fake_run),
+            mock.patch("core.manager.sniff_page", return_value=[]) as sniff,
+        ):
+            result = self.manager._recover_with_fallback(
+                task.id,
+                task,
+                PermanentDownloadError("hata"),
+                source_url=task.url,
+                source_audio_url="",
+            )
+        self.assertEqual(result, "")
+        # page_url engellendi; source_url (aynı sayfa) taranır.
+        self.assertEqual(sniff.call_count, 1)
+        self.assertEqual(sniff.call_args.args[0], task.url)
+        self.assertIn("http://127.0.0.1/admin", task.log_tail)
 
 
 class ManagerRunTaskFallbackTests(unittest.TestCase):

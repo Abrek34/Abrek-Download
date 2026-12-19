@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import re
 import threading
 import time
 from html import escape
@@ -12,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from .config import API_HOST, API_PORT
+from .config import API_HOST, API_PORT, is_valid_api_token, normalize_api_token
 from .i18n import current_language, t
 from .manager import DownloadManager
 from .utils import is_junk_capture_url
@@ -20,17 +21,23 @@ from .utils import is_junk_capture_url
 log = logging.getLogger("videoavci.api")
 
 MAX_BODY = 1024 * 1024
-ALLOWED_ORIGIN_PREFIXES = (
-    "chrome-extension://",
-    "moz-extension://",
-    "safari-web-extension://",
-    "safari-extension://",
+_CHROME_EXTENSION_RE = re.compile(r"chrome-extension://[a-p]{32}")
+_MOZ_EXTENSION_RE = re.compile(
+    r"moz-extension://[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
+_SAFARI_EXTENSION_RE = re.compile(
+    r"safari(?:-web)?-extension://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*"
 )
 ALLOWED_HOSTS = {
     API_HOST,
     "localhost",
     f"{API_HOST}:{API_PORT}",
     f"localhost:{API_PORT}",
+}
+ALLOWED_LOCAL_ORIGINS = {
+    f"http://{API_HOST}:{API_PORT}",
+    f"http://localhost:{API_PORT}",
 }
 
 
@@ -41,7 +48,7 @@ def host_allowed(value: str | None) -> bool:
     karşı ek bir koruma katmanı sağlar.
     """
     if not value:
-        return True
+        return False
     return value.strip().lower() in ALLOWED_HOSTS
 
 
@@ -51,31 +58,27 @@ def origin_allowed(origin: str | None, host: str | None = None) -> bool:
     ``Origin`` başlığı yoksa veya ``null`` ise istek reddedilir; böylece
     harici siteler/curl gibi kaynaklar köprüyü kullanamaz. ``Origin`` yoksa
     ancak ``Host`` localhost/127.0.0.1 ise aynı-origin olduğu kabul edilir.
+    Eklenti origin biçimleri tarayıcıların ürettiği kesin biçimlerle
+    sınırlandırılır; rastgele ``chrome-extension://...`` değerleri kabul
+    edilmez.
     """
     if not origin:
         # Origin başlığı yoksa yalnızca yerel (localhost) sunucudan gelen
         # aynı-origin isteğe izin ver.
-        if host:
-            host = host.strip().lower()
-            if host in {
-                API_HOST,
-                "localhost",
-                f"{API_HOST}:{API_PORT}",
-                f"localhost:{API_PORT}",
-            }:
-                return True
+        if host and host_allowed(host):
+            return True
         return False
     origin = origin.strip()
     if not origin or origin == "null":
         return False
-    for prefix in ALLOWED_ORIGIN_PREFIXES:
-        if origin.startswith(prefix):
-            # Boş "chrome-extension://" gibi geçersiz kaynakları kabul etme.
-            return len(origin) > len(prefix)
-    if origin in {
-        f"http://{API_HOST}:{API_PORT}",
-        f"http://localhost:{API_PORT}",
-    }:
+    lowered = origin.lower()
+    if lowered in ALLOWED_LOCAL_ORIGINS:
+        return True
+    if _CHROME_EXTENSION_RE.fullmatch(origin):
+        return True
+    if _MOZ_EXTENSION_RE.fullmatch(lowered):
+        return True
+    if _SAFARI_EXTENSION_RE.fullmatch(lowered):
         return True
     return False
 
@@ -138,26 +141,42 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _origin_allowed(self, origin: str | None, host: str | None = None) -> bool:
         return origin_allowed(origin, host)
 
-    def _token_allowed(self) -> bool:
-        """Yapılandırılmışsa ``X-Abrek-Token`` başlığını doğrular.
-
-        ``api_token`` ayarı boşsa kimlik doğrulama zorunlu değildir (geriye
-        uyumluluk için). Ayarlandıysa yazma işlemleri bu token'ı gerektirir.
-        """
+    def _configured_token(self) -> str:
         config = getattr(self.manager, "config", None)
-        token = ""
-        if config is not None and hasattr(config, "get"):
-            token = str(config.get("api_token", "") or "").strip()
+        if config is None:
+            return ""
+        try:
+            if hasattr(config, "get"):
+                value = config.get("api_token", "")
+            else:
+                value = getattr(config, "api_token", "")
+        except Exception:
+            return ""
+        return normalize_api_token(value) if is_valid_api_token(value) else ""
+
+    def _token_allowed(self) -> bool:
+        """``X-Abrek-Token`` başlığını fail-closed olarak doğrular.
+
+        Geçerli yapılandırılmış token yoksa (boş, kısa veya bozuk) erişim
+        reddedilir. Karşılaştırma sabit zamanlıdır.
+        """
+        token = self._configured_token()
         if not token:
-            return True
-        provided = self.headers.get("X-Abrek-Token", "").strip()
-        if not provided:
+            return False
+        provided = str(self.headers.get("X-Abrek-Token", "") or "").strip()
+        if not is_valid_api_token(provided):
             return False
         # Zamanlama saldırılarını engellemek için sabit zamanlı karşılaştırma.
         try:
             return hmac.compare_digest(provided.encode("utf-8"), token.encode("utf-8"))
         except (TypeError, UnicodeError):
             return False
+
+    def _check_token(self) -> bool:
+        if self._token_allowed():
+            return True
+        self._send_json(403, {"ok": False, "error": t("server.error.token")})
+        return False
 
     def _check_rate_limit(self) -> bool:
         limiter = getattr(self, "rate_limiter", None)
@@ -183,10 +202,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             "Access-Control-Max-Age": "86400",
             "Vary": "Origin",
         }
-        if self.headers.get("Access-Control-Request-Private-Network") == "true":
-            # Chrome'un genel sitelerden yerel ağa erişim ön kontrolü.
+        origin_ok = bool(origin and origin_allowed(origin))
+        if (
+            origin_ok
+            and self.headers.get("Access-Control-Request-Private-Network") == "true"
+        ):
+            # Chrome'un genel sitelerden yerel ağa erişim ön kontrolü yalnızca
+            # izin verilen eklenti/yerel origin'e bildirilir.
             headers["Access-Control-Allow-Private-Network"] = "true"
-        if origin and origin_allowed(origin):
+        if origin_ok:
             headers["Access-Control-Allow-Origin"] = origin
         return headers
 
@@ -288,10 +312,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         path = urlparse(self.path).path.rstrip("/") or "/"
         if path == "/api/health" or path == "/api/ping":
-            payload = self.manager.health()
-            if isinstance(payload, dict):
-                payload = {**payload, "token_ok": self._token_allowed()}
-            self._send_json(200, payload)
+            self._send_json(200, self._public_health())
+            return
+        if (
+            path in {"/api/captures", "/api/tasks", "/api/stats"}
+            or path.startswith("/api/tasks/")
+        ) and not self._check_token():
             return
         if path == "/api/captures":
             snapshot = self.manager.snapshot()
@@ -318,11 +344,26 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         self._send_json(404, {"ok": False, "error": t("server.error.not_found")})
 
+    def _public_health(self) -> dict[str, Any]:
+        """Eklenti eşleştirmesi için asgari sağlık yanıtını döndürür.
+
+        Sürüm dışındaki yt-dlp sürümü, indirme klasörü yolu, istatistikler
+        gibi yerel bilgiler bu uç noktadan sızdırılmaz.
+        """
+        raw = self.manager.health()
+        raw = raw if isinstance(raw, dict) else {}
+        return {
+            "ok": bool(raw.get("ok", True)),
+            "app": str(raw.get("app") or "Abrek Download"),
+            "version": str(raw.get("version") or ""),
+            "token_required": True,
+            "token_ok": self._token_allowed(),
+        }
+
     def do_POST(self) -> None:
         if not self._check_host() or not self._check_origin() or not self._check_rate_limit():
             return
-        if not self._token_allowed():
-            self._send_json(403, {"ok": False, "error": t("server.error.token")})
+        if not self._check_token():
             return
         path = urlparse(self.path).path.rstrip("/")
         payload = self._read_json()
@@ -451,8 +492,7 @@ class ApiHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         if not self._check_host() or not self._check_origin() or not self._check_rate_limit():
             return
-        if not self._token_allowed():
-            self._send_json(403, {"ok": False, "error": t("server.error.token")})
+        if not self._check_token():
             return
         path = urlparse(self.path).path.rstrip("/")
         if path == "/api/captures":

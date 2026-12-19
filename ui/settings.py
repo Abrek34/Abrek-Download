@@ -15,6 +15,7 @@ from core.config import (
     PROJECT_DIR,
     VERSION,
     generate_api_token,
+    is_valid_api_token,
 )
 from core.models import QUALITY_LABELS
 from core.utils import open_path
@@ -401,7 +402,18 @@ class SettingsPage(tk.Frame):
         token_controls = tk.Frame(row, bg=CARD)
         token_controls.pack(side="right", padx=(16, 0))
         self.api_token_entry = self._entry(token_controls, width=22)
+        self.api_token_entry.configure(show="•")
         self.api_token_entry.pack(side="left", ipady=6, ipadx=4)
+        self.api_token_visible = False
+        self.api_token_toggle_button = make_button(
+            token_controls,
+            t("settings.api_token_show"),
+            self.toggle_api_token_visibility,
+            kind="ghost",
+            size=8,
+            bg=CARD,
+        )
+        self.api_token_toggle_button.pack(side="left", padx=(4, 0))
         make_button(
             token_controls,
             t("settings.api_token_copy"),
@@ -447,6 +459,24 @@ class SettingsPage(tk.Frame):
         tk.Label(
             body,
             text=t("settings.allow_local_network_hint"),
+            bg=CARD,
+            fg=MUTED,
+            font=font(8),
+            anchor="w",
+            justify="left",
+            wraplength=720,
+        ).pack(fill="x", padx=(24, 0), pady=(0, 6))
+
+        self.allow_remote_components_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            body,
+            text=t("settings.allow_remote_components"),
+            variable=self.allow_remote_components_var,
+            style="TCheckbutton",
+        ).pack(fill="x", pady=(6, 3))
+        tk.Label(
+            body,
+            text=t("settings.allow_remote_components_hint"),
             bg=CARD,
             fg=MUTED,
             font=font(8),
@@ -691,6 +721,7 @@ class SettingsPage(tk.Frame):
         self.subtitles_var.set(bool(config.get("download_subtitles", False)))
         self.ssl_verify_var.set(bool(config.get("ssl_verify", True)))
         self.allow_local_network_var.set(bool(config.get("allow_local_network", False)))
+        self.allow_remote_components_var.set(bool(config.get("allow_remote_components", False)))
         self.organize_by_type_var.set(bool(config.get("organize_by_type", False)))
         self.allow_silent_video_var.set(bool(config.get("allow_silent_video", False)))
         finish_action = str(config.get("shutdown_on_finish", "none") or "none")
@@ -736,6 +767,17 @@ class SettingsPage(tk.Frame):
         if path:
             self.cookies_file_entry.delete(0, "end")
             self.cookies_file_entry.insert(0, path)
+
+    def toggle_api_token_visibility(self) -> None:
+        self.api_token_visible = not bool(getattr(self, "api_token_visible", False))
+        self.api_token_entry.configure(show="" if self.api_token_visible else "•")
+        self.api_token_toggle_button.configure(
+            text=t(
+                "settings.api_token_hide"
+                if self.api_token_visible
+                else "settings.api_token_show"
+            )
+        )
 
     def copy_api_token(self) -> None:
         token = self.api_token_entry.get().strip()
@@ -809,8 +851,8 @@ class SettingsPage(tk.Frame):
             cookies_file_text = str(expanded)
 
         api_token_text = self.api_token_entry.get().strip()
-        if api_token_text and len(api_token_text) < API_TOKEN_MIN_LENGTH:
-            self.app.toast(t("settings.err.api_token_short"), "error")
+        if not is_valid_api_token(api_token_text):
+            self.app.toast(t("settings.err.api_token_invalid"), "error")
             return
 
         try:
@@ -872,6 +914,7 @@ class SettingsPage(tk.Frame):
                 "download_subtitles": bool(self.subtitles_var.get()),
                 "ssl_verify": bool(self.ssl_verify_var.get()),
                 "allow_local_network": bool(self.allow_local_network_var.get()),
+                "allow_remote_components": bool(self.allow_remote_components_var.get()),
                 "organize_by_type": bool(self.organize_by_type_var.get()),
                 "allow_silent_video": bool(self.allow_silent_video_var.get()),
                 "shutdown_on_finish": finish_action,

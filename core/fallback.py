@@ -15,7 +15,8 @@ import subprocess
 import threading
 import time
 import uuid
-from http.cookiejar import DefaultCookiePolicy, MozillaCookieJar
+import weakref
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
@@ -24,12 +25,15 @@ from urllib.request import Request
 from .binaries import find_ffmpeg, probe_file_streams
 from .config import PARTS_DIR
 from .errors import DownloadError
+from .guard_proxy import GuardProxy
 from .i18n import t
+from .netguard import BlockedUrlError, validate_url
 from .sniff import fetch_hls_candidates, fetch_text
 from .utils import (
     USER_AGENT,
     cookies_file_path,
     is_http_url,
+    load_cookie_jar,
     normalize_proxy,
     sanitize_filename,
     strip_ansi,
@@ -151,8 +155,11 @@ class FfmpegDownloader:
         self._tail: list[str] = []
         self._cookie_jar: MozillaCookieJar | None = None
         self._cookie_jar_loaded = False
+        self._cookie_lock = threading.RLock()
         self._hls_cache: dict[str, bool] = {}
         self._start_time = time.time()
+        self._guard_proxy: GuardProxy | None = None
+        self._guard_proxy_lock = threading.RLock()
 
     # ------------------------------------------------------------------ events
     def pause(self) -> None:
@@ -199,6 +206,113 @@ class FfmpegDownloader:
         return bool(find_ffmpeg())
 
     # ------------------------------------------------------------------ helpers
+    def _allow_private(self) -> bool:
+        try:
+            return bool(_config_value(self.config, "allow_local_network", False))
+        except Exception:
+            return False
+
+    def _ssl_verify(self) -> bool:
+        try:
+            return bool(_config_value(self.config, "ssl_verify", True))
+        except Exception:
+            return True
+
+    def _validate_target(self, url: str) -> None:
+        """İndirme girdisini SSRF'ye karşı doğrular; engellenirse FallbackError."""
+        text = str(url or "").strip()
+        if not is_http_url(text):
+            raise FallbackError(t("fallback.invalid_url"))
+        try:
+            validate_url(text, allow_private=self._allow_private(), resolve=True)
+        except BlockedUrlError as exc:
+            raise FallbackError(str(exc)) from exc
+
+    def _candidate_allowed(self, url: str) -> bool:
+        text = str(url or "").strip()
+        if not is_http_url(text):
+            return False
+        try:
+            validate_url(text, allow_private=self._allow_private(), resolve=True)
+        except BlockedUrlError:
+            return False
+        return True
+
+    def _guard_headers(self, url: str) -> dict[str, str]:
+        """Proxy'nin hedef isteğe ekleyeceği hassas başlıklar."""
+        headers: dict[str, str] = {}
+        referer = self._referer()
+        if referer:
+            headers["Referer"] = referer
+        cookie = self._cookie_header(url)
+        if cookie:
+            headers["Cookie"] = cookie
+        return headers
+
+    def _header_injection_needed(self) -> bool:
+        if self._referer():
+            return True
+        try:
+            return bool(cookies_file_path(_config_value(self.config, "cookies_file", "")))
+        except Exception:
+            return False
+
+    def _new_guard_proxy(self) -> GuardProxy:
+        owner_ref = weakref.ref(self)
+
+        def provider(url: str) -> dict[str, str]:
+            owner = owner_ref()
+            if owner is None:
+                return {}
+            return owner._guard_headers(url)
+
+        return GuardProxy(
+            allow_private=self._allow_private(),
+            upstream_proxy=str(_config_value(self.config, "proxy", "") or ""),
+            header_provider=provider,
+            ssl_verify=self._ssl_verify(),
+            enable_mitm=self._header_injection_needed(),
+        )
+
+    def _ensure_guard_proxy(self) -> GuardProxy:
+        with self._guard_proxy_lock:
+            proxy = self._guard_proxy
+            if proxy is None:
+                proxy = self._new_guard_proxy()
+                proxy.start()
+                self._guard_proxy = proxy
+            return proxy
+
+    def _close_guard_proxy(self) -> None:
+        with self._guard_proxy_lock:
+            proxy = self._guard_proxy
+            self._guard_proxy = None
+        if proxy is not None:
+            proxy.close()
+
+    @contextmanager
+    def _guard_session(self):
+        """Bir indirme denemesi boyunca tek filtreli proxy'yi paylaşır."""
+        created = False
+        with self._guard_proxy_lock:
+            proxy = self._guard_proxy
+            if proxy is None:
+                proxy = self._new_guard_proxy()
+                proxy.start()
+                self._guard_proxy = proxy
+                created = True
+        try:
+            yield proxy
+        finally:
+            if created:
+                self._close_guard_proxy()
+
+    def __del__(self) -> None:
+        try:
+            self._close_guard_proxy()
+        except Exception:
+            pass
+
     def _referer(self) -> str:
         value = (
             getattr(self.task, "referer", "")
@@ -207,24 +321,22 @@ class FfmpegDownloader:
         )
         return str(value or "").strip().replace("\r", "").replace("\n", "")
 
-    def _cookies_for(self, url: str) -> MozillaCookieJar | None:
+    def _cookies_for(self, url: str) -> Any:
         """Çerez dosyasını yükler; yalnızca adrese uygun çerezleri döndürür."""
         if not self._cookie_jar_loaded:
-            self._cookie_jar_loaded = True
-            path = cookies_file_path(_config_value(self.config, "cookies_file", ""))
-            if path:
-                try:
-                    # Host-only çerezler (domain_specified=False) alt alan
-                    # adlarına gönderilmemelidir; Python'un varsayılan
-                    # politikası bunları alt alanlara sızdırabiliyor.
-                    policy = DefaultCookiePolicy(
-                        strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain
-                    )
-                    jar = MozillaCookieJar(path, policy=policy)
-                    jar.load(ignore_discard=True, ignore_expires=True)
-                    self._cookie_jar = jar
-                except Exception:
-                    self._cookie_jar = None
+            with self._cookie_lock:
+                if not self._cookie_jar_loaded:
+                    self._cookie_jar_loaded = True
+                    path = cookies_file_path(_config_value(self.config, "cookies_file", ""))
+                    if path:
+                        try:
+                            # Host-only çerezler (domain_specified=False) alt alan
+                            # adlarına gönderilmemelidir; ortak yükleyici sıkı
+                            # politikayı, boyut ve dosya güvenliği denetimlerini
+                            # uygular.
+                            self._cookie_jar = load_cookie_jar(path)
+                        except Exception:
+                            self._cookie_jar = None
         return self._cookie_jar
 
     def _cookie_header(self, url: str) -> str:
@@ -242,30 +354,38 @@ class FfmpegDownloader:
         return header[:8000]
 
     def _input_args(self, url: str) -> list[str]:
-        """HTTP girdisi için ffmpeg ağ seçeneklerini üretir."""
+        """HTTP girdisi için ffmpeg ağ seçeneklerini üretir.
+
+        Çerez/referer gibi hassas başlıklar ve kullanıcı proxy kimlik bilgileri
+        argv'ye girmez; filtreli yerel proxy üzerinden enjekte edilir.
+        """
         args: list[str] = []
-        if not str(url or "").lower().startswith(("http://", "https://")):
+        text = str(url or "")
+        if not text.lower().startswith(("http://", "https://")):
             return args
+        self._validate_target(text)
+        proxy = self._ensure_guard_proxy()
         args += ["-rw_timeout", "30000000"]
         args += ["-user_agent", USER_AGENT]
-        header_lines: list[str] = []
-        referer = self._referer()
-        if referer:
-            header_lines.append(f"Referer: {referer}")
-        cookie = self._cookie_header(url)
-        if cookie:
-            header_lines.append(f"Cookie: {cookie}")
-        if header_lines:
-            args += ["-headers", "".join(line + "\r\n" for line in header_lines)]
-        proxy = normalize_proxy(_config_value(self.config, "proxy", ""))
-        if proxy and proxy.lower().startswith("http"):
-            args += ["-http_proxy", proxy]
-        try:
-            verify = bool(_config_value(self.config, "ssl_verify", True))
-        except Exception:
-            verify = True
+        args += ["-http_proxy", proxy.url]
+        # Manifest içindeki ikincil adreslerin file/udp gibi protokollere
+        # kaçmasını engelle; proxy kullanılıyorsa httpproxy de gerekir.
+        args += [
+            "-protocol_whitelist",
+            "http,https,tcp,tls,crypto,httpproxy",
+        ]
+        verify = self._ssl_verify()
         if not verify:
             args += ["-tls_verify", "0"]
+        elif text.lower().startswith("https://") and proxy.enable_mitm:
+            try:
+                proxy.ensure_ca()
+                if proxy.ca_file:
+                    args += ["-ca_file", proxy.ca_file]
+            except Exception as exc:
+                raise FallbackError(
+                    t("fallback.failed", detail=str(exc)[:200])
+                ) from exc
         args += [
             "-reconnect",
             "1",
@@ -315,6 +435,7 @@ class FfmpegDownloader:
             "-nostats",
         ]
         for url in input_urls:
+            self._validate_target(url)
             cmd += self._input_args(url)
             cmd += ["-i", url]
         cmd += ["-map_metadata", "-1"]
@@ -393,12 +514,11 @@ class FfmpegDownloader:
             raise FallbackError(t("fallback.unexpected_video_stream"))
 
     def _environment(self) -> dict[str, str]:
-        env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
-        proxy = normalize_proxy(_config_value(self.config, "proxy", ""))
-        if proxy:
-            for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
-                env[key] = proxy
-        return env
+        # Kullanıcı proxy kimlik bilgileri ve harici proxy değişkenleri alt
+        # sürece sızmasın; ffmpeg yalnızca filtreli yerel proxy'yi kullanır.
+        from .guard_proxy import safe_subprocess_env
+
+        return safe_subprocess_env()
 
     def _emit_progress(
         self,
@@ -507,7 +627,15 @@ class FfmpegDownloader:
         """Günlüğe yazılacak komuttan çerez/başlık değerlerini gizler."""
         visible = list(cmd)
         for index, item in enumerate(visible[:-1]):
-            if item in {"-headers", "-cookies", "-http_proxy"}:
+            if item in {
+                "-headers",
+                "-cookies",
+                "-http_proxy",
+                "-add-header",
+                "--add-header",
+                "--proxy",
+                "--cookies",
+            }:
                 visible[index + 1] = t("fallback.hidden_value")
         return visible
 
@@ -524,14 +652,17 @@ class FfmpegDownloader:
         final_extension: str | None = None,
     ) -> str:
         self._check_stop()
+        for url in input_urls:
+            self._validate_target(url)
         tmp = self._new_tmp(extension)
         try:
-            cmd = self._build_command(input_urls, tmp, fmt, maps, extra_args)
-            self.log_cb(
-                t("fallback.log.prefix")
-                + " ".join(self._redacted_command(cmd))
-            )
-            self._run_command(cmd)
+            with self._guard_session():
+                cmd = self._build_command(input_urls, tmp, fmt, maps, extra_args)
+                self.log_cb(
+                    t("fallback.log.prefix")
+                    + " ".join(self._redacted_command(cmd))
+                )
+                self._run_command(cmd)
             self._validate_output(
                 tmp,
                 expect_video=expect_video,
@@ -556,6 +687,8 @@ class FfmpegDownloader:
     def _download_pair(self, video_url: str, audio_url: str) -> str:
         if not video_url or not audio_url:
             raise FallbackError(t("fallback.pair_missing_urls"))
+        self._validate_target(video_url)
+        self._validate_target(audio_url)
         errors: list[Exception] = []
         attempts = (
             (
@@ -595,6 +728,7 @@ class FfmpegDownloader:
         raise errors[-1] if errors else FallbackError(t("fallback.merge_failed"))
 
     def _download_single(self, url: str) -> str:
+        self._validate_target(url)
         errors: list[Exception] = []
         for fmt, extension, extra in (
             ("mp4", ".mp4", ["-movflags", "+faststart"]),
@@ -637,6 +771,10 @@ class FfmpegDownloader:
             if pairs:
                 self.log_cb(t("fallback.hls_pairs_found", count=len(pairs)))
             for candidate in pairs:
+                if not candidate or not self._candidate_allowed(candidate.url):
+                    continue
+                if candidate.audio_url and not self._candidate_allowed(candidate.audio_url):
+                    continue
                 try:
                     return self._download_pair(candidate.url, candidate.audio_url)
                 except (FallbackPaused, FallbackCanceled):
@@ -646,6 +784,7 @@ class FfmpegDownloader:
         raise errors[-1] if errors else FallbackError(t("fallback.ffmpeg_download_failed"))
 
     def _download_audio_source(self, source: str) -> str:
+        self._validate_target(source)
         errors: list[Exception] = []
         try:
             return self._run_attempt(
@@ -687,6 +826,7 @@ class FfmpegDownloader:
 
     def _download_audio_mp3(self) -> str:
         source = self.audio_url or self.url
+        self._validate_target(source)
         errors: list[Exception] = []
         try:
             return self._download_audio_source(source)
@@ -708,8 +848,12 @@ class FfmpegDownloader:
                 pairs = []
             seen = {source}
             for candidate in pairs:
+                if not candidate:
+                    continue
                 audio_source = candidate.audio_url or candidate.url
                 if not audio_source or audio_source in seen:
+                    continue
+                if not self._candidate_allowed(audio_source):
                     continue
                 seen.add(audio_source)
                 self.log_cb(
@@ -724,6 +868,7 @@ class FfmpegDownloader:
         raise errors[-1] if errors else FallbackError("Ses indirilemedi.")
 
     def _download_audio_stream(self) -> str:
+        self._validate_target(self.url)
         errors: list[Exception] = []
         for fmt, extension in (("ipod", ".m4a"), ("matroska", ".mka")):
             try:
@@ -743,6 +888,7 @@ class FfmpegDownloader:
         raise errors[-1] if errors else FallbackError(t("fallback.audio_stream_failed"))
 
     def _download_video_stream(self) -> str:
+        self._validate_target(self.url)
         errors: list[Exception] = []
         for fmt, extension, extra in (
             ("mp4", ".mp4", ["-movflags", "+faststart"]),
@@ -824,32 +970,37 @@ class FfmpegDownloader:
         self._check_stop()
         if not self.url or not is_http_url(self.url):
             raise FallbackError(t("fallback.invalid_url"))
-        self.status_cb("downloading", t("task.status.downloading"))
-        if self.audio_only:
-            return self._download_audio_stream()
-        if self.video_only:
-            return self._download_video_stream()
-        if self.quality == "audio":
-            return self._download_audio_mp3()
+        self._validate_target(self.url)
         if self.audio_url:
-            try:
-                return self._download_pair(self.url, self.audio_url)
-            except (FallbackPaused, FallbackCanceled):
-                raise
-            except Exception as exc:
-                self.log_cb(t("fallback.separate_merge_failed", error=exc))
-                # Çift başarısız olursa ana adresi tek başına da dene.
+            self._validate_target(self.audio_url)
+        self.status_cb("downloading", t("task.status.downloading"))
+        with self._guard_session():
+            if self.audio_only:
+                return self._download_audio_stream()
+            if self.video_only:
+                return self._download_video_stream()
+            if self.quality == "audio":
+                return self._download_audio_mp3()
+            if self.audio_url:
                 try:
-                    return self._download_single(self.url)
+                    return self._download_pair(self.url, self.audio_url)
                 except (FallbackPaused, FallbackCanceled):
                     raise
-                except Exception:
-                    raise exc
-        return self._download_single(self.url)
+                except Exception as exc:
+                    self.log_cb(t("fallback.separate_merge_failed", error=exc))
+                    # Çift başarısız olursa ana adresi tek başına da dene.
+                    try:
+                        return self._download_single(self.url)
+                    except (FallbackPaused, FallbackCanceled):
+                        raise
+                    except Exception:
+                        raise exc
+            return self._download_single(self.url)
 
     def download(self) -> str:
         return self.run()
 
     def cleanup(self) -> None:
+        self._close_guard_proxy()
         for path in list(self._tmp_paths):
             self._drop_tmp(path)

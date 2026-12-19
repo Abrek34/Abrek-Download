@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -72,11 +73,18 @@ class PriorityTests(unittest.TestCase):
         self.assertFalse(self.manager.set_priority("yok", "low"))
 
     def test_add_url_accepts_priority_and_rejects_invalid(self):
-        task, duplicate = self.manager.add_url("https://site.test/a.mp4", priority="high")
-        self.assertFalse(duplicate)
-        self.assertEqual(task.priority, "high")
-        low, _ = self.manager.add_url("https://site.test/b.mp4", priority="gecersiz")
-        self.assertEqual(low.priority, "normal")
+        with mock.patch(
+            "core.netguard._resolve_host", return_value=["93.184.216.34"]
+        ):
+            task, duplicate = self.manager.add_url(
+                "https://site.test/a.mp4", priority="high"
+            )
+            self.assertFalse(duplicate)
+            self.assertEqual(task.priority, "high")
+            low, _ = self.manager.add_url(
+                "https://site.test/b.mp4", priority="gecersiz"
+            )
+            self.assertEqual(low.priority, "normal")
 
     def test_add_url_blocks_private_network_by_default(self):
         with self.assertRaises(BlockedUrlError):
@@ -92,13 +100,16 @@ class PriorityTests(unittest.TestCase):
         self.assertEqual(task.url, "http://192.168.1.20/video.mp4")
 
     def test_add_urls_counts_blocked_as_invalid(self):
-        added, duplicate, invalid = self.manager.add_urls(
-            [
-                "https://site.test/ok.mp4",
-                "http://10.0.0.5/private.mp4",
-                "ftp://site.test/a.mp4",
-            ]
-        )
+        with mock.patch(
+            "core.netguard._resolve_host", return_value=["93.184.216.34"]
+        ):
+            added, duplicate, invalid = self.manager.add_urls(
+                [
+                    "https://site.test/ok.mp4",
+                    "http://10.0.0.5/private.mp4",
+                    "ftp://site.test/a.mp4",
+                ]
+            )
         self.assertEqual((added, duplicate, invalid), (1, 0, 2))
 
     def test_add_capture_blocks_private_network(self):
@@ -152,7 +163,7 @@ class StatsIntegrationTests(unittest.TestCase):
         self.assertIn("completed", result)
 
     def test_completed_task_updates_stats_store(self):
-        manager = bare_manager(self.tempdir.name)
+        manager = bare_manager(self.tempdir.name, allow_local_network=True)
         store = StatsStore(Path(self.tempdir.name) / "stats.json")
         manager.stats_store = store
         task = DownloadTask(url="https://site.test/watch/1", kind="page", status="downloading")
@@ -166,7 +177,7 @@ class StatsIntegrationTests(unittest.TestCase):
         self.assertEqual(store.summary()["total_bytes"], len(b"media"))
 
     def test_failed_task_updates_error_stat(self):
-        manager = bare_manager(self.tempdir.name)
+        manager = bare_manager(self.tempdir.name, allow_local_network=True)
         store = StatsStore(Path(self.tempdir.name) / "stats.json")
         manager.stats_store = store
         task = DownloadTask(url="https://site.test/watch/1", kind="page", status="downloading")
@@ -180,7 +191,7 @@ class StatsIntegrationTests(unittest.TestCase):
         self.assertEqual(store.summary()["error_total"], 1)
 
     def test_task_error_and_log_tail_mask_sensitive_urls(self):
-        manager = bare_manager(self.tempdir.name)
+        manager = bare_manager(self.tempdir.name, allow_local_network=True)
         task = DownloadTask(url="https://site.test/a.mp4", kind="direct", status="downloading")
         manager.tasks[task.id] = task
         manager.active_ids.add(task.id)
@@ -267,6 +278,151 @@ class SnapshotCacheTests(unittest.TestCase):
             self.assertIsNotNone(manager._snapshot_cache)
             manager.set_priority(task.id, "high")
             self.assertIsNone(manager._snapshot_cache)
+
+
+
+class UpdateYtdlpTests(unittest.TestCase):
+    def _call_update(self, manager):
+        done = threading.Event()
+        results = []
+
+        def callback(ok, message):
+            results.append((ok, message))
+            done.set()
+
+        manager.update_ytdlp(callback)
+        self.assertTrue(done.wait(5), "update_ytdlp geri çağrısı gelmedi")
+        return results[0]
+
+    def test_update_uses_hash_locked_wheels_with_sanitized_env_and_redacts_output(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            lock = root / "requirements.lock"
+            lock.write_text(
+                "yt-dlp[default]==2026.12.12 \\\n"
+                f"    --hash=sha256:{'0' * 64}\n",
+                encoding="utf-8",
+            )
+            manager = bare_manager(tempdir)
+            manager._ytdlp_version_cache = "eski"
+            completed = SimpleNamespace(
+                returncode=0,
+                stdout="ok Authorization: Bearer COKGIZLI",
+                stderr="",
+            )
+            with mock.patch("core.manager.PROJECT_DIR", root), mock.patch(
+                "core.manager.subprocess.run", return_value=completed
+            ) as run, mock.patch.dict(
+                os.environ,
+                {
+                    "HTTP_PROXY": "http://127.0.0.1:9999",
+                    "HTTPS_PROXY": "http://127.0.0.1:9999",
+                    "ALL_PROXY": "socks5://127.0.0.1:9999",
+                    "PIP_INDEX_URL": "https://kotu.example/simple",
+                    "PIP_TRUSTED_HOST": "kotu.example",
+                },
+            ):
+                ok, output = self._call_update(manager)
+
+            self.assertTrue(ok)
+            self.assertEqual(manager._ytdlp_version_cache, None)
+            self.assertNotIn("COKGIZLI", output)
+            self.assertIn("Authorization: ***", output)
+            command = run.call_args.args[0]
+            self.assertEqual(
+                command,
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "--isolated",
+                    "install",
+                    "--no-input",
+                    "--disable-pip-version-check",
+                    "--no-deps",
+                    "--only-binary=:all:",
+                    "--require-hashes",
+                    "--upgrade",
+                    "-r",
+                    str(lock),
+                ],
+            )
+            env = run.call_args.kwargs["env"]
+            for key in (
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "PIP_INDEX_URL",
+                "PIP_TRUSTED_HOST",
+            ):
+                self.assertNotIn(key, env)
+            self.assertEqual(env["PIP_CONFIG_FILE"], os.devnull)
+            self.assertEqual(env["PIP_NO_INPUT"], "1")
+            self.assertEqual(env["PIP_DISABLE_PIP_VERSION_CHECK"], "1")
+            self.assertNotIn("YOUTUBE_DL_SKIP_PYTHON_CHECK", env)
+
+    def test_update_failure_keeps_cache_and_redacts_error(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            (root / "requirements.lock").write_text(
+                "yt-dlp[default]==2026.12.12\n", encoding="utf-8"
+            )
+            manager = bare_manager(tempdir)
+            manager._ytdlp_version_cache = "eski"
+            failed = SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr="Hata: https://user:parola@cdn.test/a?token=GIZLI",
+            )
+            with mock.patch("core.manager.PROJECT_DIR", root), mock.patch(
+                "core.manager.subprocess.run", return_value=failed
+            ):
+                ok, output = self._call_update(manager)
+            self.assertFalse(ok)
+            self.assertEqual(manager._ytdlp_version_cache, "eski")
+            self.assertNotIn("parola", output)
+            self.assertNotIn("GIZLI", output)
+
+    def test_update_rejects_missing_or_symlinked_lock_without_running_pip(self):
+        for case in ("missing", "symlink", "oversize"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tempdir:
+                root = Path(tempdir)
+                if case == "symlink":
+                    target = root / "real.lock"
+                    target.write_text(
+                        "yt-dlp[default]==2026.12.12\n", encoding="utf-8"
+                    )
+                    (root / "requirements.lock").symlink_to(target)
+                elif case == "oversize":
+                    (root / "requirements.lock").write_bytes(
+                        b"x" * (2 * 1024 * 1024 + 1)
+                    )
+                manager = bare_manager(tempdir)
+                manager._ytdlp_version_cache = "eski"
+                with mock.patch("core.manager.PROJECT_DIR", root), mock.patch(
+                    "core.manager.subprocess.run"
+                ) as run:
+                    ok, output = self._call_update(manager)
+                self.assertFalse(ok)
+                run.assert_not_called()
+                self.assertEqual(manager._ytdlp_version_cache, "eski")
+                self.assertTrue(output)
+
+    def test_update_redacts_exception_message(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            (root / "requirements.lock").write_text(
+                "yt-dlp[default]==2026.12.12\n", encoding="utf-8"
+            )
+            manager = bare_manager(tempdir)
+            with mock.patch("core.manager.PROJECT_DIR", root), mock.patch(
+                "core.manager.subprocess.run",
+                side_effect=RuntimeError("Cookie: gizli=COKGIZLI"),
+            ):
+                ok, output = self._call_update(manager)
+            self.assertFalse(ok)
+            self.assertNotIn("COKGIZLI", output)
+            self.assertIn("Cookie: ***", output)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ Linux için, tarayıcı eklentisiyle çalışan bir video indirici. İnternette 
 oynatılan videoları otomatik yakalar; YouTube gibi sitelerde `yt-dlp`, doğrudan
 medya dosyalarında çok parçalı indirme motoru kullanır.
 
-Masaüstünde `Abrek-Download-main` klasöründe çalışır. Sürüm: **1.18.1**.
+Masaüstünde `Abrek-Download-main` klasöründe çalışır. Sürüm: **1.19.0**.
 
 ## Özellikler
 
@@ -33,13 +33,16 @@ Masaüstünde `Abrek-Download-main` klasöründe çalışır. Sürüm: **1.18.1*
   LAN/NAS indirmeleri için Ayarlar'dan izin verilebilir). Her yönlendirme
   adımı tek tek doğrulanır ve özel ağa yönlendiren zincirler engellenir.
   XML manifestlerinde DTD/ENTITY bildirimleri reddedilir; geckodriver sabit
-  sürüme ve sürüm çıktısı denetimine, deno SHA-256 doğrulamasına tabidir;
-  indirilen arşivlerde üye sayısı, boyut ve yol güvenliği sınırları uygulanır;
-  XPI paketlerinde eklenti kimliği ve imza dosyası çifti doğrulanır. Yerel API
-  erişim anahtarı yeni kurulumlarda otomatik üretilir, sabit zamanlı
-  karşılaştırılır ve sağlık yanıtında anahtarın kendisi asla döndürülmez.
-  İstemci başına hız sınırı uygulanır; günlük ve hata metinlerindeki imzalı URL
-  parametreleri maskelenir.
+  sürüme, platforma özel SHA-256 arşiv özetine ve sürüm çıktısı denetimine,
+  deno SHA-256 doğrulamasına tabidir; indirilen arşivlerde üye sayısı, boyut ve
+  yol güvenliği sınırları uygulanır; XPI paketlerinde eklenti kimliği ve imza
+  dosyası çifti doğrulanır. Alt süreçler (yt-dlp/ffmpeg) loopback guard proxy
+  üzerinden hedefleri doğrulanarak ve hassas başlıkları komut satırına
+  yazmadan çalıştırılır. Yerel API erişim anahtarı yeni ve eski kurulumlarda
+  otomatik üretilir, sabit zamanlı karşılaştırılır ve sağlık yanıtında
+  anahtarın kendisi asla döndürülmez. İstemci başına hız sınırı uygulanır;
+  günlük dosyaları 0600 izinle yazılır ve günlük/hata metinlerindeki imzalı URL
+  parametreleri ile hassas başlıklar maskelenir.
 - **Öncelikli kuyruk ve istatistikler:** Görevlere yüksek/normal/düşük öncelik
   verilebilir (arayüz menüsü ve `POST /api/tasks/<id>/priority`). Günlük,
   haftalık ve aylık indirme miktarları, tamamlanma/hata sayıları, başarı oranı
@@ -340,18 +343,24 @@ eder. Ek bir koruma olarak **erişim anahtarı** (API token) kullanılır:
    üretilip `config.json` dosyasına kaydedilir. **Ayarlar → Erişim anahtarı**
    alanında görünür; **Kopyala** düğmesiyle panoya alınabilir, **Yeni anahtar
    üret** ile değiştirilebilir.
-2. **Eski ayar dosyalarında** anahtar boşsa geriye uyumluluk için boş kalır ve
-   kimlik doğrulama istenmez. Güvenli varsayılana geçmek için Ayarlar'da
-   **Yeni anahtar üret**'e basıp **Kaydet**'i seçin (veya en az 8 karakterlik
-   bir anahtar girin).
+2. **Eski ayar dosyalarında** anahtar boş veya geçersizse uygulama açılışta
+   güvenli rastgele bir anahtar üretip `config.json` dosyasına kaydeder; boş
+   token artık API'yi açmaz. **Bu, tokensiz yerel API kullanan eski
+   otomasyonlar için bilinçli kırıcı bir değişikliktir:** otomasyonlarınızda
+   isteklerinize `X-Abrek-Token` başlığıyla Ayarlar → Erişim anahtarı'ndaki
+   değeri ekleyin ve eklentiyi yeni anahtarla eşleştirin. Ayarlar'daki
+   **Yeni anahtar üret** düğmesiyle anahtarı istediğiniz zaman
+   değiştirebilirsiniz.
 3. Tarayıcı eklentisinin popup'ında **Güvenlik** alanına aynı anahtarı
    yapıştırın. Ayrı bir onay kutusu yoktur; anahtar alanı boş bırakılırsa
    eklenti token göndermez. Anahtar uyuşmazsa popup **Eşleştirme gerekli**
    uyarısı verir ve HTTP 403 hatası Güvenlik alanını öne çıkarır.
-4. Anahtar tanımlıysa yazma işlemleri (`/api/download`, `/api/captures`,
-   `DELETE`) ve komut satırından ikinci örnek bağlantı kuyruğu `X-Abrek-Token`
-   başlığıyla gönderilir. `GET /api/health` yalnızca `token_required` ve
-   `token_ok` durumlarını döndürür; anahtarın kendisini asla döndürmez.
+4. Anahtar zorunludur: yazma işlemleri (`/api/download`, `/api/captures`,
+   `DELETE`), özel GET uçları (`/api/tasks`, `/api/tasks/<id>`,
+   `/api/captures`, `/api/stats`) ve komut satırından ikinci örnek bağlantı
+   kuyruğu `X-Abrek-Token` başlığıyla gönderilir. `GET /api/health` yalnızca
+   `token_required` ve `token_ok` durumlarını döndürür; anahtarın kendisini
+   asla döndürmez.
 
 Anahtar yalnızca aynı makinedeki yerel köprü ve eklenti arasında
 paylaşılmalıdır; hiçbir yerde paylaşılmamalı veya ağ üzerinden gönderilmemelidir.

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import shutil
 import struct
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -221,6 +224,251 @@ class ExtensionContractTests(unittest.TestCase):
         self.assertIn("/moz/addon/install", launcher)
         self.assertIn("temporary", launcher)
         self.assertIn("--install-geckodriver", launcher)
+
+    def test_popup_token_field_is_masked_and_toggleable(self):
+        for browser in ("chrome", "firefox"):
+            html = (EXT / browser / "popup.html").read_text(encoding="utf-8")
+            popup = (EXT / browser / "popup.js").read_text(encoding="utf-8")
+            css = (EXT / browser / "popup.css").read_text(encoding="utf-8")
+            with self.subTest(browser=browser):
+                self.assertIn('id="apiToken"', html)
+                self.assertIn('type="password"', html)
+                self.assertRegex(html, r'id="apiToken"[^>]*autocomplete="off"')
+                self.assertIn('id="toggleToken"', html)
+                self.assertIn("Erişim anahtarını göster", html)
+                self.assertIn("Göster</button>", html)
+                self.assertNotIn('type="text" id="apiToken"', html)
+                self.assertIn("tokenToggle.addEventListener('click'", popup)
+                self.assertIn("input.type = reveal ? 'text' : 'password'", popup)
+                self.assertIn("reveal ? 'Gizle' : 'Göster'", popup)
+                self.assertIn(".token-row", css)
+
+    def test_extension_filters_private_and_loopback_hosts(self):
+        popup = (EXT / "chrome" / "popup.js").read_text(encoding="utf-8")
+        background = (EXT / "chrome" / "background.js").read_text(encoding="utf-8")
+        for source in (popup, background):
+            self.assertIn("function isPrivateHostname(hostname)", source)
+            self.assertIn("function isSafeHttpUrl(url)", source)
+            self.assertIn("function isPrivateIPv4(host)", source)
+            self.assertIn("169 && b === 254", source)
+            self.assertIn("100 && b >= 64 && b <= 127", source)
+            self.assertIn("host.endsWith('.internal')", source)
+        self.assertIn("function isHttp(url) {\n  return isSafeHttpUrl(url);", popup)
+        self.assertIn("if (!item || !isHttp(item.url)) continue;", popup)
+        self.assertIn("!item || !isHttp(item.url)", popup.split("async function downloadItem", 1)[1])
+        self.assertIn("if (!isSafeHttpUrl(url)) return true;", background)
+        self.assertIn("if (!isSafeHttpUrl(pageUrl)) return;", background)
+        self.assertIn("if (!entry || !isSafeHttpUrl(entry.url)) continue;", background)
+
+    def test_auto_send_is_respected_by_pending_retry(self):
+        for browser in ("chrome", "firefox"):
+            background = (EXT / browser / "background.js").read_text(encoding="utf-8")
+            retry_body = background.split("async function retryPending()", 1)[1]
+            retry_body = retry_body.split("async function handleDetection", 1)[0]
+            with self.subTest(browser=browser):
+                self.assertIn("if (await isCapturePaused()) return;", retry_body)
+                self.assertIn("if (settings.autoSend === false) return;", retry_body)
+                self.assertLess(
+                    retry_body.index("settings.autoSend === false"),
+                    retry_body.index("postCapture(entry"),
+                )
+            page_body = background.split(
+                "async function checkAndAddVideoPage", 1
+            )[1].split("function classify(", 1)[0]
+            self.assertIn("settings.autoSend !== false", page_body)
+            self.assertIn("if (!isSafeHttpUrl(pageUrl)) return;", page_body)
+
+    @unittest.skipUnless(shutil.which("deno"), "Deno yok")
+    def test_deno_popup_private_host_classifier(self):
+        popup = (EXT / "chrome" / "popup.js").read_text(encoding="utf-8")
+        start = popup.index("function isPrivateIPv4(host)")
+        end = popup.index("function isHttp(url)")
+        helpers = popup[start:end]
+        cases = {
+            "safe": [
+                "https://cdn.test/video.mp4",
+                "http://8.8.8.8/video.mp4",
+                "https://[2001:4860:4860::8888]/video.mp4",
+                "https://video.example.com/watch?v=1",
+            ],
+            "blocked": [
+                "http://localhost:8765/api/health",
+                "http://127.0.0.1:8765/",
+                "http://127.0.0.2/",
+                "http://10.0.0.1/",
+                "http://172.16.0.1/",
+                "http://192.168.1.1/",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://100.64.0.1/",
+                "http://0.0.0.0/",
+                "http://[::1]/",
+                "http://[fe80::1]/",
+                "http://[fc00::1]/",
+                "http://[::ffff:127.0.0.1]/",
+                "http://metadata.google.internal/",
+                "http://printer.local/",
+                "http://service.internal/",
+                "http://2130706433/",
+                "ftp://example.com/video.mp4",
+                "javascript:alert(1)",
+                "not a url",
+            ],
+        }
+        script = helpers + "\nconst cases = " + json.dumps(cases) + ";\n"
+        script += (
+            "for (const url of cases.safe) {\n"
+            "  if (!isSafeHttpUrl(url)) { console.error('expected safe', url); Deno.exit(1); }\n"
+            "}\n"
+            "for (const url of cases.blocked) {\n"
+            "  if (isSafeHttpUrl(url)) { console.error('expected blocked', url); Deno.exit(1); }\n"
+            "}\n"
+        )
+        result = subprocess.run(
+            [shutil.which("deno"), "eval", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("deno"), "Deno yok")
+    def test_deno_background_auto_send_and_private_filters(self):
+        background = (EXT / "chrome" / "background.js").read_text(encoding="utf-8")
+        harness = r"""
+const store = { settings: { autoSend: true, quality: 'best' }, pending: [] };
+const fetchCalls = [];
+let health = { token_required: false, token_ok: true, capture_paused: false };
+globalThis.fetch = async (url, options = {}) => {
+  fetchCalls.push({ url: String(url), options });
+  if (String(url).includes('/api/health')) {
+    return { ok: true, status: 200, json: async () => health };
+  }
+  if (String(url).includes('/api/captures')) {
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }
+  return { ok: false, status: 404, json: async () => ({}) };
+};
+function clone(value) { return value === undefined ? undefined : JSON.parse(JSON.stringify(value)); }
+globalThis.browser = {
+  runtime: {
+    lastError: null,
+    onMessage: { addListener() {} },
+    onInstalled: { addListener() {} },
+    onStartup: { addListener() {} },
+    sendMessage() { return Promise.resolve(); },
+  },
+  storage: {
+    local: {
+      async get(keys) {
+        if (typeof keys === 'string') return { [keys]: clone(store[keys]) };
+        const out = {};
+        for (const key of keys || []) out[key] = clone(store[key]);
+        return out;
+      },
+      async set(values) { Object.assign(store, clone(values)); },
+      async remove(key) { delete store[key]; },
+    },
+    onChanged: { addListener() {} },
+  },
+  tabs: {
+    async get(tabId) { return { id: tabId, url: 'https://www.youtube.com/watch?v=1', title: 'Test' }; },
+    onRemoved: { addListener() {} },
+    onUpdated: { addListener() {} },
+  },
+  webRequest: {
+    onBeforeRequest: { addListener() {} },
+    onHeadersReceived: { addListener() {} },
+  },
+  action: { async setBadgeText() {}, async setBadgeBackgroundColor() {} },
+  alarms: { create() {}, onAlarm: { addListener() {} } },
+};
+"""
+        checks = r"""
+function assert(condition, message) {
+  if (!condition) { console.error(message); Deno.exit(1); }
+}
+
+// Arka plan betiğinin açılıştaki retryPending çağrısının bitmesini bekle.
+await new Promise((resolve) => setTimeout(resolve, 50));
+fetchCalls.length = 0;
+
+assert(shouldIgnore('http://127.0.0.1:8765/video.mp4') === true, 'loopback ignored');
+assert(shouldIgnore('http://192.168.1.5/video.mp4') === true, 'private ignored');
+assert(shouldIgnore('http://localhost/video.mp4') === true, 'localhost ignored');
+assert(shouldIgnore('https://cdn.test/video.mp4') === false, 'public allowed');
+
+// autoSend kapalıyken bekleyenler gönderilmez.
+store.settings = { autoSend: false, quality: 'best' };
+store.pending = [{ url: 'https://cdn.test/a.mp4', tabId: 1 }];
+fetchCalls.length = 0;
+await retryPending();
+assert(!fetchCalls.some((call) => call.url.includes('/api/captures')), 'autoSend off sent pending');
+assert(store.pending.length === 1, 'autoSend off dropped pending');
+
+// Açıkken yalnızca güvenli adres gönderilir; özel ağ adresi kuyruktan atılır.
+store.settings = { autoSend: true, quality: 'best' };
+store.pending = [
+  { url: 'https://cdn.test/a.mp4', tabId: 1 },
+  { url: 'http://127.0.0.1/secret', tabId: 1 },
+];
+fetchCalls.length = 0;
+await retryPending();
+const posted = fetchCalls.filter((call) => call.url.includes('/api/captures'));
+assert(posted.length === 1, 'expected one safe pending capture');
+assert(posted[0].options.body.includes('https://cdn.test/a.mp4'), 'safe url missing');
+assert(!posted[0].options.body.includes('127.0.0.1'), 'private url leaked');
+assert(store.pending.length === 0, 'unsafe pending not dropped');
+
+// autoSend kapalıyken yeni sayfa yakalaması gönderilmez.
+store.settings = { autoSend: false, quality: 'best' };
+fetchCalls.length = 0;
+await checkAndAddVideoPage(7, 'https://www.youtube.com/watch?v=2', 'Video');
+assert(!fetchCalls.some((call) => call.url.includes('/api/captures')), 'autoSend off sent page');
+const saved = JSON.parse(JSON.stringify(store['tab:7']));
+assert(saved.items.length === 1 && saved.items[0].sent === false, 'page capture not saved unsent');
+
+// Özel ağdaki sayfa sayfa yakalaması olarak kaydedilmez.
+await checkAndAddVideoPage(8, 'http://127.0.0.1/private', 'Private', true);
+assert(store['tab:8'] === undefined, 'private page captured');
+
+// autoSend açıkken sayfa yakalaması gönderilir.
+store.settings = { autoSend: true, quality: 'best' };
+fetchCalls.length = 0;
+await checkAndAddVideoPage(9, 'https://www.youtube.com/watch?v=3', 'Video');
+assert(fetchCalls.some((call) => call.url.includes('/api/captures')), 'autoSend on did not send page');
+"""
+        script = harness + "\n" + background + "\n" + checks
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "harness.js"
+            path.write_text(script, encoding="utf-8")
+            result = subprocess.run(
+                [shutil.which("deno"), "run", "--quiet", str(path)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+    def test_dist_xpi_matches_firefox_extension_sources(self):
+        xpi = ROOT / "dist" / "Abrek-Download-firefox.xpi"
+        if not xpi.is_file():
+            self.skipTest("dist XPI bu kopyada üretilmemiş (gitignore'lu çıktı)")
+        source = EXT / "firefox"
+        expected = {
+            path.relative_to(source).as_posix(): path.read_bytes()
+            for path in sorted(source.rglob("*"))
+            if path.is_file() and not path.name.startswith(".")
+        }
+        import zipfile
+
+        with zipfile.ZipFile(xpi) as archive:
+            names = {item.filename for item in archive.infolist() if not item.is_dir()}
+            self.assertEqual(names, set(expected))
+            for name, data in expected.items():
+                with self.subTest(name=name):
+                    self.assertEqual(archive.read(name), data)
 
     def test_network_hooks_cover_object_and_iframe_requests(self):
         expected = "types: ['media', 'xmlhttprequest', 'other', 'object', 'sub_frame']"

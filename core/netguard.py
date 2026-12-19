@@ -97,7 +97,12 @@ def host_blocked(host: str, *, resolve: bool = True) -> bool:
         return _is_blocked_ip(text)
     if not resolve:
         return False
-    for address in _resolve_host(text):
+    addresses = _resolve_host(text)
+    if not addresses:
+        # DNS çözümü başarısızsa hedefin güvenli olduğu kanıtlanamaz;
+        # fail-closed davranıp engelliyoruz (DNS rebinding/kesinti senaryosu).
+        return True
+    for address in addresses:
         if _is_blocked_ip(address):
             return True
     return False
@@ -128,6 +133,44 @@ def validate_url(
     if host_blocked(host, resolve=resolve):
         raise BlockedUrlError(t("netguard.blocked_private"))
     return text
+
+
+def resolve_safe_addresses(
+    host: str,
+    *,
+    allow_private: bool = False,
+) -> list[str]:
+    """Hedef ana makineyi çözer ve tüm adreslerin güvenli olduğunu doğrular.
+
+    Dönen liste bağlantı için sabitlenebilecek IP adresleridir. ``allow_private``
+    True ise adresler kontrol edilmez; çözüm başarısızsa ana makine adı geri
+    döner (çağıran normal soket çözümüne bırakır).
+    """
+    text = str(host or "").strip().lower().strip("[]").rstrip(".")
+    if not text:
+        raise BlockedUrlError(t("netguard.blocked_private"))
+    if allow_private:
+        try:
+            ipaddress.ip_address(text)
+            return [text]
+        except ValueError:
+            resolved = _resolve_host(text)
+            return resolved or [text]
+    if text in _LOCAL_HOSTNAMES or text.endswith(_LOCAL_SUFFIXES):
+        raise BlockedUrlError(t("netguard.blocked_private"))
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        addresses = _resolve_host(text)
+        if not addresses:
+            raise BlockedUrlError(t("netguard.blocked_private"))
+        if any(_is_blocked_ip(address) for address in addresses):
+            raise BlockedUrlError(t("netguard.blocked_private"))
+        return addresses
+    else:
+        if _is_blocked_ip(text):
+            raise BlockedUrlError(t("netguard.blocked_private"))
+        return [text]
 
 
 def url_allowed(url: str, *, allow_private: bool = False, resolve: bool = True) -> bool:
@@ -180,6 +223,124 @@ def _close_quietly(response: Any) -> None:
         pass
 
 
+def _is_real_response(response: Any) -> bool:
+    """``requests.Response`` nesnesi mi? Test sahteleri/ mock'lar değil."""
+    try:
+        import requests
+    except Exception:
+        return False
+    return isinstance(response, requests.Response)
+
+
+def _peer_endpoint(response: Any) -> tuple[str, int] | None:
+    """Gerçek ``requests`` yanıtının bağlandığı soket peer'ını bulur."""
+    try:
+        raw = response.raw
+    except Exception:
+        return None
+    candidates: list[Any] = []
+    try:
+        fp = getattr(raw, "_fp", None)
+        inner = getattr(fp, "fp", None)
+        candidates.append(getattr(getattr(inner, "raw", None), "_sock", None))
+        candidates.append(getattr(getattr(fp, "raw", None), "_sock", None))
+        candidates.append(getattr(getattr(raw, "_connection", None), "sock", None))
+        original = getattr(raw, "_original_response", None)
+        ofp = getattr(original, "fp", None)
+        candidates.append(getattr(getattr(ofp, "raw", None), "_sock", None))
+    except Exception:
+        pass
+    for sock in candidates:
+        if sock is None:
+            continue
+        try:
+            peer = sock.getpeername()
+        except Exception:
+            continue
+        if isinstance(peer, (tuple, list)) and peer:
+            host = str(peer[0]).split("%", 1)[0].strip("[]")
+            try:
+                port = int(peer[1]) if len(peer) > 1 else 0
+            except (TypeError, ValueError):
+                port = 0
+            if host:
+                return host, port
+        elif isinstance(peer, str) and peer:
+            return peer.split("%", 1)[0], 0
+    return None
+
+
+def _proxy_in_use(session: Any, url: str) -> bool:
+    """İstek kullanıcı/sistem proxy'si üzerinden mi gidecek?"""
+    try:
+        import requests.utils as request_utils
+    except Exception:
+        return False
+    proxies: dict[str, Any] = {}
+    try:
+        session_proxies = getattr(session, "proxies", None) or {}
+        if isinstance(session_proxies, dict):
+            proxies.update(session_proxies)
+    except Exception:
+        pass
+    merge = getattr(session, "merge_environment_settings", None)
+    if callable(merge):
+        try:
+            merged = merge(url, {}, None, None, None)
+            if isinstance(merged, dict) and isinstance(merged.get("proxies"), dict):
+                proxies = dict(merged["proxies"] or {})
+        except Exception:
+            pass
+    try:
+        selected = request_utils.select_proxy(url, proxies)
+    except Exception:
+        selected = ""
+    return bool(selected)
+
+
+def _verify_response_peer(
+    session: Any,
+    url: str,
+    response: Any,
+    *,
+    allow_private: bool,
+) -> None:
+    """Gerçek bağlantının peer IP'sini doğrulayarak DNS rebinding'i engeller.
+
+    Sahte/mock yanıtlar ile ``allow_private`` açık istekler atlanır. Gerçek
+    ``requests.Response`` yanıtında peer alınamazsa fail-closed davranılır.
+    """
+    if allow_private or not _is_real_response(response):
+        return
+    if _proxy_in_use(session, url):
+        # Kullanıcının açıkça yapılandırdığı proxy hedef adı kendisi çözer;
+        # peer adresi proxy sunucusudur (ör. yerel Tor/Clash ajanı).
+        return
+    endpoint = _peer_endpoint(response)
+    if not endpoint:
+        _close_quietly(response)
+        raise BlockedUrlError(t("netguard.blocked_private"))
+    peer_ip, _port = endpoint
+    try:
+        address = ipaddress.ip_address(peer_ip.strip().strip("[]"))
+    except ValueError:
+        _close_quietly(response)
+        raise BlockedUrlError(t("netguard.blocked_private"))
+    if address.is_multicast or address.is_unspecified or address.is_loopback:
+        _close_quietly(response)
+        raise BlockedUrlError(t("netguard.blocked_private"))
+    if address.is_link_local or address.is_private or address.is_reserved:
+        _close_quietly(response)
+        raise BlockedUrlError(t("netguard.blocked_private"))
+    try:
+        blocked = not address.is_global
+    except Exception:
+        blocked = True
+    if blocked:
+        _close_quietly(response)
+        raise BlockedUrlError(t("netguard.blocked_private"))
+
+
 def open_safe(
     session: Any,
     method: str,
@@ -220,8 +381,17 @@ def open_safe(
         kwargs["timeout"] = timeout
         kwargs["allow_redirects"] = False
         if method_name == "get":
-            kwargs["stream"] = stream
+            # Gerçek yanıtlarda soket peer'ını doğrulayabilmek için her zaman
+            # akışlı alırız; çağıran stream istemediyse aşağıda gövdeyi yükleyip
+            # bağlantıyı kapatırız.
+            kwargs["stream"] = True
         response = requester(current, **kwargs)
+        _verify_response_peer(
+            session,
+            current,
+            response,
+            allow_private=allow_private,
+        )
         status = _response_status(response)
         location = _header_value(response, "Location").strip()
         if status in _REDIRECT_STATUSES and location:
@@ -242,6 +412,15 @@ def open_safe(
         except BlockedUrlError:
             _close_quietly(response)
             raise
+        if method_name == "get" and not stream and _is_real_response(response):
+            # open_safe akışlı istedi; çağıran akışsız bekliyorsa gövdeyi
+            # yükle ve bağlantıyı havuza/işletim sistemine bırak.
+            try:
+                response.content  # noqa: B018 - yan etki için yüklenir
+            except Exception:
+                _close_quietly(response)
+                raise
+            _close_quietly(response)
         return response
     raise BlockedUrlError(t("netguard.too_many_redirects"))
 

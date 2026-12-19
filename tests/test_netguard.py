@@ -110,9 +110,11 @@ class NetguardTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertTrue(host_blocked(value, resolve=False))
 
-    def test_unresolvable_hostname_is_not_blocked_at_format_stage(self):
+    def test_unresolvable_hostname_is_blocked_fail_closed(self):
         with mock.patch("core.netguard._resolve_host", return_value=[]):
-            self.assertFalse(host_blocked("unknown.example", resolve=True))
+            self.assertTrue(host_blocked("unknown.example", resolve=True))
+            self.assertTrue(host_blocked("unknown.example", resolve=False) is False)
+            self.assertFalse(url_allowed("https://unknown.example/v.mp4"))
 
 
 class OpenSafeRedirectTests(unittest.TestCase):

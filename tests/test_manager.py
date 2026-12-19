@@ -123,6 +123,7 @@ if __name__ == "__main__":
 class ProbeAvTests(unittest.TestCase):
     def setUp(self):
         self.manager = DownloadManager.__new__(DownloadManager)
+        self.manager.config = {"allow_local_network": True}
 
     def test_detects_audio_only_hls(self):
         import json
@@ -171,6 +172,15 @@ class ProbeAvTests(unittest.TestCase):
                 (False, True),
             )
 
+    def test_rejects_private_target_before_starting_ytdlp(self):
+        self.manager.config = {}
+        with mock.patch("core.manager.subprocess.run") as run:
+            self.assertEqual(
+                self.manager._probe_av("http://127.0.0.1/private.m3u8"),
+                (False, False),
+            )
+        run.assert_not_called()
+
     def test_invalid_output_is_safe(self):
         completed = SimpleNamespace(returncode=1, stdout="", stderr="boom")
         with mock.patch("core.manager.subprocess.run", return_value=completed):
@@ -178,6 +188,32 @@ class ProbeAvTests(unittest.TestCase):
                 self.manager._probe_av("https://cdn.test/broken.m3u8"),
                 (False, False),
             )
+
+
+class SubprocessTargetValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.manager = DownloadManager.__new__(DownloadManager)
+        self.manager.config = {}
+        self.manager.cancel_requested = set()
+        self.manager.pause_requested = set()
+
+    def test_ffmpeg_rejects_private_target_before_start(self):
+        task = DownloadTask(url="http://127.0.0.1/private.m3u8")
+        with mock.patch("core.manager.FfmpegDownloader") as downloader:
+            with self.assertRaises(PermanentDownloadError):
+                self.manager._run_ffmpeg_candidate(
+                    task.id, task, "http://127.0.0.1/private.m3u8"
+                )
+        downloader.assert_not_called()
+
+    def test_ytdlp_rejects_private_target_before_start(self):
+        task = DownloadTask(url="http://127.0.0.1/private.mp4")
+        with mock.patch("core.manager.YtDlpDownloader") as downloader:
+            with self.assertRaises(PermanentDownloadError):
+                self.manager._download_one(
+                    task, "http://127.0.0.1/private.mp4", task.id
+                )
+        downloader.assert_not_called()
 
 
 class FindMatchingAudioTests(unittest.TestCase):
@@ -358,6 +394,7 @@ class SnapshotTests(unittest.TestCase):
 class FetchFirstSegmentTests(unittest.TestCase):
     def test_rejects_oversized_probe_data(self):
         manager = DownloadManager.__new__(DownloadManager)
+        manager.config = {"allow_local_network": True}
 
         class Response:
             status_code = 200
@@ -463,7 +500,10 @@ class BatchAddTests(unittest.TestCase):
         manager = DownloadManager.__new__(DownloadManager)
         manager.lock = __import__("threading").RLock()
         manager.tasks = {}
-        manager.config = {"default_quality": "best"}
+        manager.config = {
+            "default_quality": "best",
+            "allow_local_network": True,
+        }
         manager._finish_action_done = True
         manager._save_locked = mock.Mock()
         manager._wake = mock.Mock()
@@ -1060,6 +1100,7 @@ class QueuePersistenceTests(unittest.TestCase):
             "auto_retry": False,
             "shutdown_on_finish": "none",
             "max_concurrent": 2,
+            "allow_local_network": True,
         }
         manager.config = SimpleNamespace(
             download_dir=Path(self.tempdir.name),

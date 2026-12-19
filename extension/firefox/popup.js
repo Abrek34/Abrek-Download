@@ -68,8 +68,75 @@ function postJson(path, body) {
   });
 }
 
+function isPrivateIPv4(host) {
+  const parts = String(host || '').split('.');
+  if (parts.length !== 4 || !parts.every((part) => /^\d{1,3}$/.test(part))) return true;
+  const octets = parts.map(Number);
+  if (octets.some((octet) => octet < 0 || octet > 255)) return true;
+  const [a, b, c] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a === 233 && b === 252 && c === 0) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isPrivateHostname(hostname) {
+  let host = String(hostname || '').trim().toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  while (host.endsWith('.')) host = host.slice(0, -1);
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host === 'metadata' ||
+    host === 'ip6-localhost' ||
+    host === 'ip6-loopback' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.localdomain') ||
+    host.endsWith('.internal')
+  ) return true;
+  if (host.includes(':')) {
+    if (host === '::' || host === '::1') return true;
+    const tail = host.slice(host.lastIndexOf(':') + 1);
+    if (tail.includes('.')) return isPrivateIPv4(tail);
+    const first = parseInt(host.split(':')[0] || '0', 16);
+    if (Number.isNaN(first) || first === 0) return true;
+    if ((first & 0xfe00) === 0xfc00) return true;
+    if ((first & 0xffc0) === 0xfe80) return true;
+    if ((first & 0xffc0) === 0xfec0) return true;
+    if ((first & 0xff00) === 0xff00) return true;
+    if (first === 0x2001 && host.startsWith('2001:db8:')) return true;
+    return false;
+  }
+  const parts = host.split('.');
+  if (parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part))) {
+    return isPrivateIPv4(host);
+  }
+  if (/^[0-9]+$/.test(host)) return true;
+  return false;
+}
+
+function isSafeHttpUrl(url) {
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return !isPrivateHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function isHttp(url) {
-  return typeof url === 'string' && /^https?:\/\//i.test(url);
+  return isSafeHttpUrl(url);
 }
 
 function hostname(url) {
@@ -405,6 +472,10 @@ async function downloadPage() {
 }
 
 async function downloadItem(item) {
+  if (!item || !isHttp(item.url)) {
+    toast('Bu bağlantı yerel veya özel bir ağ adresine gidiyor; indirilemez.', true);
+    return;
+  }
   if (!state.online) {
     toast('Önce Abrek Download uygulamasını açın.', true);
     return;
@@ -444,6 +515,7 @@ async function sendAll() {
   let sent = 0;
   let lastError = null;
   for (const item of state.record.items) {
+    if (!item || !isHttp(item.url)) continue;
     try {
       await postJson('/api/captures', {
         url: item.url,
@@ -549,6 +621,23 @@ el('apiToken').addEventListener('change', async (event) => {
   await saveSettings();
   checkHealth();
 });
+
+const tokenToggle = el('toggleToken');
+if (tokenToggle) {
+  tokenToggle.addEventListener('click', () => {
+    const input = el('apiToken');
+    if (!input) return;
+    const reveal = input.type === 'password';
+    input.type = reveal ? 'text' : 'password';
+    tokenToggle.textContent = reveal ? 'Gizle' : 'Göster';
+    tokenToggle.setAttribute(
+      'aria-label',
+      reveal ? 'Erişim anahtarını gizle' : 'Erişim anahtarını göster',
+    );
+    tokenToggle.setAttribute('aria-pressed', reveal ? 'true' : 'false');
+    input.focus();
+  });
+}
 
 ext.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local' || !state.tab) return;

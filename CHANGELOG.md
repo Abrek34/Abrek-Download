@@ -1,5 +1,95 @@
 # Sürüm Notları
 
+## 1.19.0 — 2026-12-19
+
+### Denetim raporu düzeltmeleri: SSRF sınırı, güvenli başlık aktarımı ve tedarik zinciri
+
+- **SSRF ve ağ sınırı (P0-A):** Doğrudan indirici, HLS/DASH ayrıştırıcıları,
+  `yt-dlp` ve `ffmpeg` yedekleri tüm hedefleri `core/netguard.py` üzerinden
+  doğrular; her yönlendirme adımı yeniden denetlenir ve DNS yanıtı bağlantı
+  boyunca sabitlenir. Alt süreçler için `core/guard_proxy.py` loopback
+  HTTP/CONNECT proxy'si eklendi: hedef host doğrulanır, sabit çözülen IP'ye
+  bağlanılır, isteğe bağlı upstream HTTP/SOCKS proxy zinciri kurulur,
+  `CONNECT` yanıtıyla erken gelen baytlar korunur ve hassas başlıklar
+  (Referer/Cookie) argv'ye girmeden enjekte edilir. HTTPS'te başlık
+  enjeksiyonu gerektiğinde `openssl` ile geçici CA/leaf sertifikası üretilir
+  ve ffmpeg'e yalnızca `-ca_file` verilir. `safe_subprocess_env` proxy
+  ortam değişkenlerini temizler. `core/sniff.py` ayrıştırıcıları ile
+  `manager` yedek adayları özel/loopback adresleri reddeder; `ffmpeg`
+  girdilerine `-protocol_whitelist http,https,tcp,tls,crypto,httpproxy`
+  eklendi.
+- **Kırıcı değişiklik — eski boş API token'ı (P0-B):** Eski ayar dosyalarında
+  erişim anahtarı boş veya geçersizse uygulama açılışta güvenli rastgele bir
+  anahtar üretip `config.json` dosyasına kaydeder; boş token artık erişim
+  açmaz. Tokensiz yerel API kullanan otomasyonların `X-Abrek-Token` başlığına
+  güncel anahtarı eklemesi ve tarayıcı eklentisinin yeni anahtarla
+  eşleştirilmesi gerekir. Ayrıntılar README'deki “Erişim anahtarı
+  (eşleştirme)” bölümündedir.
+- **API köprüsü ve eklenti güvenliği (P0-B, P1-7, P2-6):** Yerel API
+  yalnızca izinli `Host`/`Origin` değerlerini kabul eder; CORS başlıkları
+  daraltılır, `/api/health` yalnızca `token_required`/`token_ok` döndürür; özel
+  GET uçları ve yazma işlemleri token ister, boş/eski token yapılandırması
+  fail-closed davranır. Eklenti
+  popup'ındaki token alanı `type="password"` + göster/gizle oldu; background
+  ve popup özel/loopback adresleri yakalamadan önce eler, `autoSend`
+  kapalıyken bekleyen kayıtları kendiliğinden göndermez. Chrome/Firefox
+  eklentileri 1.2.4 sürümüyle eşitlendi ve `dist/Abrek-Download-firefox.xpi`
+  yeniden üretildi.
+- **Gizli bilgilerin süreç argümanlarından çıkarılması (P1-5, P1-6):**
+  `yt-dlp` çağrılarında Referer gibi hassas başlıklar argv yerine 0600
+  izinli geçici `--config-locations` dosyasıyla verilir; çerez yalnızca dosya
+  yolu olarak aktarılır, kullanıcı proxy kimlik bilgileri yalnızca guard
+  proxy içinde kalır. Uzak YouTube bileşenleri (`--remote-components`)
+  varsayılan olarak kapalıdır; yalnızca ayarlardan açıkça izin verilip SSL
+  doğrulaması açıkken kullanılır. `ffmpeg` komutlarındaki başlık/proxy
+  değerleri de günlüklerde maskelenir.
+- **Bütünlük doğrulaması (P1-2, P2-1):** Doğrudan indirici sunucunun
+  `Content-MD5`, `ETag`, `Content-Length` ve `Content-Range` değerlerini
+  parça ve yanıt düzeyinde doğrular; yarım/uyumsuz parçalar
+  `TransientDownloadError` ile yeniden denenir, birleştirme sonunda boyut +
+  MD5 + SHA-256 denetlenir ve uyuşmazlıkta geçici/yarım dosyalar temizlenir.
+  Ağ/akış hataları `urllib3` istisnalarından `DownloadError` türevlerine
+  eşlenir; işçi ve tek parça indirme hata yolları bu eşlemeyi kullanır.
+- **Günlük ve dosya izinleri (P1-3, P2-4):** Günlük dizini 0700, dosyaları
+  0600 izinle oluşturulur; tüm günlük çıktısı URL kullanıcı bilgisi, hassas
+  sorgu parametreleri, yol belirteçleri ve satır içi/quotelanmış
+  `Authorization`, `Cookie`, `X-Abrek-Token`, `X-API-Key` başlıklarını
+  maskeleyen ortak formatter'dan geçer. `redact_url`/`redact_text`
+  genişletildi; yönetici hata mesajları redakte edilerek göreve ve günlüğe
+  yazılır. Çerez dosyası okuma symlink, düzenli olmayan dosya, 0/aşırı boyut,
+  grup/diğer yazılabilir izin ve yabancı sahiplik durumlarında reddedilir;
+  dünya tarafından okunabilir çerez dosyası için yol veya içerik sızdırmayan
+  bir kez uyarı günlüğü üretilir.
+- **Çerez politikası (P1-1):** `requests.Session` tabanlı istemciler
+  `StrictCookieSession` kullanır; host-only çerezler alt alan adlarına
+  gönderilmez ve her istek/yönlendirmede çerez başlığı sıkı politikayla
+  yeniden hesaplanır. `direct`, `sniff`, `fallback` ve `manager` ortak
+  yükleyiciyi paylaşır.
+- **Kurulum arayüzü süreç yönetimi (P1-4):** `install_gui.py` alt süreci
+  yeni oturumda başlatır; pencere kapatılırken süreç grubuna `SIGTERM`,
+  gerekirse `SIGKILL` gönderilir ve çıktı akışı kapatılır; torun süreçler
+  öksüz kalmaz.
+- **Tedarik zinciri (P1-8, P2-3):** `requirements.txt` doğrudan bağımlılıkları
+  tam sürümle sabitler; `requirements.lock` tüm doğrudan/dolaylı paketleri
+  sürüm + SHA-256 hash ile kilitler. `deps.sh`, `guncelle.sh`,
+  `manager.update_ytdlp` ve CI yalnızca kilit dosyasını `--require-hashes
+  --only-binary=:all: --no-deps` ile kullanır; eksik/symlink/bozuk kilit
+  reddedilir. Geckodriver arşivleri platforma göre sabit SHA-256 ile
+  doğrulanır; XPI paketleme symlink, gizli dosya, `__pycache__` ve kaynak
+  dizini dışına çıkan yolları atlar.
+- **Sağlamlaştırma ve test kapsamı (P2-2, P2-5, P2-7, P2-8):**
+  `ui/theme.py` modül yüklemesinde `globals()` kullanmadan açık palet
+  atamalarına geçti; tema okuma hataları daraltıldı. Test paketi 620 teste
+  çıkarıldı: SSRF/yönlendirme/guard proxy, HTTPS MITM + gerçek `ffmpeg`
+  `-ca_file` indirmesi, çerez politikası ve dosya izinleri, bütünlük/parça
+  hataları, günlük redaksiyonu, kurulum süreç grupları, uzak bileşen
+  etkileşimi, yt-dlp argv sızıntıları, eklenti JS davranışları (Deno),
+  CLI/örnek kilidi/API hata yolları, resume/worker/merge akışları ve kilitli
+  bağımlılık kurulumu regresyon testleriyle doğrulandı. Ölçülen kapsam
+  `app.py` ~%29, `core/direct.py` ~%74, `core/ytdlp.py` ~%90 ve genel ~%60'a
+  yükseldi. Yerel CI iş akışı kilitli bağımlılık kurulumu ve JavaScript
+  denetimlerini içerir.
+
 ## 1.18.1 — 2026-12-18
 
 ### Eksik sistem araçlarının otomatik kurulumu, ortak `deps.sh` ve sağlamlaştırılmış kurulum akışı

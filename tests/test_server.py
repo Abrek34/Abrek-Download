@@ -9,15 +9,19 @@ from unittest import mock
 
 os.environ["ABREK_LANG"] = "tr"
 
+from core.config import API_TOKEN_MIN_LENGTH
 from core.models import DownloadTask
 from core.server import ApiHandler, ApiRateLimiter, host_allowed, origin_allowed
+
+VALID_TOKEN = "super-secret-token"
+CHROME_ORIGIN = "chrome-extension://" + "a" * 32
+MOZ_ORIGIN = "moz-extension://12345678-1234-1234-1234-123456789abc"
+SAFARI_ORIGIN = "safari-web-extension://com.abrek.download"
 
 
 class HostAllowedTests(unittest.TestCase):
     def test_allows_local_addresses(self):
         for value in (
-            None,
-            "",
             "127.0.0.1",
             "127.0.0.1:8765",
             "localhost",
@@ -27,8 +31,11 @@ class HostAllowedTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertTrue(host_allowed(value))
 
-    def test_rejects_foreign_hosts(self):
+    def test_rejects_missing_and_foreign_hosts(self):
         for value in (
+            None,
+            "",
+            "   ",
             "evil.example",
             "127.0.0.1.evil.example",
             "192.168.1.10:8765",
@@ -42,9 +49,11 @@ class HostAllowedTests(unittest.TestCase):
 class OriginAllowedTests(unittest.TestCase):
     def test_allows_extensions_and_local_dashboard(self):
         for value in (
-            "chrome-extension://abcdefghijklmnop",
-            "moz-extension://abcdefghijklmnop",
-            "safari-web-extension://abcdefghijklmnop",
+            CHROME_ORIGIN,
+            MOZ_ORIGIN,
+            MOZ_ORIGIN.upper().replace("MOZ-EXTENSION://", "moz-extension://"),
+            SAFARI_ORIGIN,
+            "safari-extension://com.example.ext",
             "http://127.0.0.1:8765",
             "http://localhost:8765",
         ):
@@ -59,6 +68,14 @@ class OriginAllowedTests(unittest.TestCase):
             "https://evil.example",
             "http://127.0.0.1:9999",
             "chrome-extension://",
+            "chrome-extension://abcdefghijklmnop",
+            "chrome-extension://" + "z" * 32,
+            "chrome-extension://" + "a" * 32 + "/path",
+            "moz-extension://abcdefghijklmnop",
+            "moz-extension://12345678-1234-1234-1234-123456789abz",
+            "safari-web-extension://",
+            "safari-web-extension://evil/path",
+            "safari-web-extension://evil?x=1",
         ):
             with self.subTest(value=value):
                 self.assertFalse(origin_allowed(value))
@@ -78,18 +95,46 @@ class ApiRouteTests(unittest.TestCase):
 
     def test_get_stats(self):
         manager = SimpleNamespace(
-            stats=mock.Mock(return_value={"active": 1, "queued": 2, "retrying": 1})
+            config={"api_token": VALID_TOKEN},
+            stats=mock.Mock(return_value={"active": 1, "queued": 2, "retrying": 1}),
         )
         handler = self.make_handler("/api/stats", manager)
+        handler.headers["X-Abrek-Token"] = VALID_TOKEN
         handler.do_GET()
         handler._send_json.assert_called_once_with(
             200, {"ok": True, "active": 1, "queued": 2, "retrying": 1}
         )
 
+    def test_private_get_requires_configured_token(self):
+        manager = SimpleNamespace(
+            config={"api_token": VALID_TOKEN},
+            stats=mock.Mock(),
+        )
+        handler = self.make_handler("/api/stats", manager)
+        handler.do_GET()
+        handler._send_json.assert_called_once()
+        self.assertEqual(handler._send_json.call_args.args[0], 403)
+        manager.stats.assert_not_called()
+
+    def test_private_get_accepts_configured_token(self):
+        manager = SimpleNamespace(
+            config={"api_token": VALID_TOKEN},
+            stats=mock.Mock(return_value={"active": 0, "queued": 0, "retrying": 0}),
+        )
+        handler = self.make_handler("/api/stats", manager)
+        handler.headers["X-Abrek-Token"] = VALID_TOKEN
+        handler.do_GET()
+        self.assertEqual(handler._send_json.call_args.args[0], 200)
+        manager.stats.assert_called_once()
+
     def test_get_task_detail(self):
         task = DownloadTask(url="https://x.test/a.mp4", retry_count=1)
-        manager = SimpleNamespace(get_task=mock.Mock(return_value=task))
+        manager = SimpleNamespace(
+            config={"api_token": VALID_TOKEN},
+            get_task=mock.Mock(return_value=task),
+        )
         handler = self.make_handler(f"/api/tasks/{task.id}", manager)
+        handler.headers["X-Abrek-Token"] = VALID_TOKEN
         handler.do_GET()
         status, payload = handler._send_json.call_args.args
         self.assertEqual(status, 200)
@@ -97,17 +142,23 @@ class ApiRouteTests(unittest.TestCase):
         self.assertEqual(payload["task"]["retry_count"], 1)
 
     def test_get_missing_task_returns_404(self):
-        manager = SimpleNamespace(get_task=mock.Mock(return_value=None))
+        manager = SimpleNamespace(
+            config={"api_token": VALID_TOKEN},
+            get_task=mock.Mock(return_value=None),
+        )
         handler = self.make_handler("/api/tasks/yok", manager)
+        handler.headers["X-Abrek-Token"] = VALID_TOKEN
         handler.do_GET()
         self.assertEqual(handler._send_json.call_args.args[0], 404)
 
     def test_capture_download_endpoint(self):
         task = DownloadTask(url="https://x.test/a.mp4")
         manager = SimpleNamespace(
-            download_capture=mock.Mock(return_value=(task, False))
+            config={"api_token": VALID_TOKEN},
+            download_capture=mock.Mock(return_value=(task, False)),
         )
         handler = self.make_handler("/api/captures/c1/download", manager)
+        handler.headers["X-Abrek-Token"] = VALID_TOKEN
         handler._read_json = lambda: {}
         handler.do_POST()
         manager.download_capture.assert_called_once_with("c1")
@@ -192,15 +243,22 @@ class ApiRouteTests(unittest.TestCase):
     def test_private_network_preflight_header(self):
         handler = ApiHandler.__new__(ApiHandler)
         handler.headers = {
-            "Origin": "chrome-extension://abcdefghijklmnop",
+            "Origin": CHROME_ORIGIN,
             "Access-Control-Request-Private-Network": "true",
         }
         headers = handler._cors_headers()
         self.assertEqual(headers["Access-Control-Allow-Private-Network"], "true")
-        self.assertEqual(
-            headers["Access-Control-Allow-Origin"],
-            "chrome-extension://abcdefghijklmnop",
-        )
+        self.assertEqual(headers["Access-Control-Allow-Origin"], CHROME_ORIGIN)
+
+    def test_private_network_header_not_sent_to_untrusted_origin(self):
+        handler = ApiHandler.__new__(ApiHandler)
+        handler.headers = {
+            "Origin": "https://evil.example",
+            "Access-Control-Request-Private-Network": "true",
+        }
+        headers = handler._cors_headers()
+        self.assertNotIn("Access-Control-Allow-Private-Network", headers)
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
 
 
 class ApiRateLimiterTests(unittest.TestCase):
@@ -233,7 +291,7 @@ class ApiRateLimiterTests(unittest.TestCase):
 
 
 class ApiTokenAndBodyTests(unittest.TestCase):
-    def make_handler(self, token: str = "super-secret-token", provided: str = ""):
+    def make_handler(self, token: str = VALID_TOKEN, provided: str = ""):
         handler = ApiHandler.__new__(ApiHandler)
         handler.manager = SimpleNamespace(
             config=SimpleNamespace(get=lambda key, default=None: token if key == "api_token" else default)
@@ -245,20 +303,35 @@ class ApiTokenAndBodyTests(unittest.TestCase):
         return handler
 
     def test_token_check_uses_constant_time_compare(self):
-        handler = self.make_handler(provided="super-secret-token")
+        handler = self.make_handler(provided=VALID_TOKEN)
         with mock.patch("core.server.hmac.compare_digest", return_value=True) as compare:
             self.assertTrue(handler._token_allowed())
         compare.assert_called_once_with(
-            b"super-secret-token", b"super-secret-token"
+            VALID_TOKEN.encode("utf-8"), VALID_TOKEN.encode("utf-8")
         )
 
     def test_token_rejects_missing_wrong_and_accepts_correct(self):
         self.assertFalse(self.make_handler()._token_allowed())
         self.assertFalse(self.make_handler(provided="yanlis-token")._token_allowed())
         self.assertTrue(
-            self.make_handler(provided="super-secret-token")._token_allowed()
+            self.make_handler(provided=VALID_TOKEN)._token_allowed()
         )
-        self.assertTrue(self.make_handler(token="")._token_allowed())
+        # Boş veya kısa/geçersiz token fail-closed davranır.
+        self.assertFalse(self.make_handler(token="")._token_allowed())
+        self.assertFalse(
+            self.make_handler(token="", provided="")._token_allowed()
+        )
+        self.assertFalse(self.make_handler(token="secret")._token_allowed())
+        self.assertFalse(
+            self.make_handler(token="secret", provided="secret")._token_allowed()
+        )
+        self.assertFalse(
+            self.make_handler(token="geçerli-token-123", provided="geçerli-token-123")
+            ._token_allowed() is False
+        )
+        self.assertFalse(
+            self.make_handler(token="bad token", provided="bad token")._token_allowed()
+        )
         unicode_handler = self.make_handler(token="şifre-çğü", provided="şifre-çğü")
         self.assertTrue(unicode_handler._token_allowed())
 
@@ -352,8 +425,37 @@ class ApiTokenPairingTests(unittest.TestCase):
         legacy = self.make_handler("/api/health", self.health_manager(""))
         legacy.do_GET()
         _, payload = legacy._send_json.call_args.args
-        self.assertFalse(payload["token_required"])
-        self.assertTrue(payload["token_ok"])
+        self.assertTrue(payload["token_required"])
+        self.assertFalse(payload["token_ok"])
+
+    def test_health_payload_is_minimized_to_whitelist(self):
+        manager = SimpleNamespace(
+            config=self.config("dogru-token-123"),
+            health=mock.Mock(
+                return_value={
+                    "ok": True,
+                    "app": "VideoAvci",
+                    "version": "1.18.1",
+                    "ytdlp": "2026.12.12",
+                    "api": "http://127.0.0.1:8765",
+                    "download_dir": "/home/user/Downloads/VideoAvci",
+                    "capture_paused": True,
+                    "token_required": True,
+                    "active": 3,
+                    "secret_debug": "leak",
+                }
+            ),
+        )
+        handler = self.make_handler("/api/health", manager)
+        handler.do_GET()
+        _, payload = handler._send_json.call_args.args
+        self.assertEqual(
+            set(payload),
+            {"ok", "app", "version", "token_required", "token_ok"},
+        )
+        self.assertNotIn("download_dir", str(payload))
+        self.assertNotIn("ytdlp", str(payload))
+        self.assertNotIn("secret_debug", str(payload))
 
     def test_health_rejects_wrong_token_in_pairing_state(self):
         manager = self.health_manager("dogru-token-123")
@@ -406,7 +508,7 @@ class ApiTokenPairingTests(unittest.TestCase):
         self.assertEqual(paired._send_json.call_args.args[0], 200)
         manager.clear_captures.assert_called_once()
 
-    def test_legacy_empty_token_keeps_writes_working(self):
+    def test_legacy_empty_token_is_fail_closed(self):
         task = DownloadTask(url="https://x.test/a.mp4")
         manager = SimpleNamespace(
             config=self.config(""),
@@ -415,8 +517,8 @@ class ApiTokenPairingTests(unittest.TestCase):
         handler = self.make_handler("/api/download", manager)
         handler._read_json = lambda: {"url": task.url}
         handler.do_POST()
-        self.assertEqual(handler._send_json.call_args.args[0], 200)
-        manager.add_url.assert_called_once()
+        self.assertEqual(handler._send_json.call_args.args[0], 403)
+        manager.add_url.assert_not_called()
 
 
 class PriorityApiTests(unittest.TestCase):

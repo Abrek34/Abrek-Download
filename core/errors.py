@@ -268,6 +268,34 @@ def error_from_request(exc: BaseException, prefix: str = "") -> DownloadError:
     return DownloadError(message)
 
 
+def error_from_urllib3(exc: BaseException, prefix: str = "") -> DownloadError:
+    """urllib3 katmanından doğrudan gelen istisnayı tipli hataya çevirir."""
+    message = f"{prefix}: {exc}" if prefix else str(exc)
+    try:
+        import urllib3.exceptions as urllib3_exceptions
+    except Exception:
+        return TransientDownloadError(message, code="connection")
+    if isinstance(exc, urllib3_exceptions.SSLError):
+        return PermanentDownloadError(message, code="ssl")
+    if isinstance(exc, urllib3_exceptions.TimeoutError):
+        return TransientDownloadError(message, code="timeout")
+    location_error = getattr(urllib3_exceptions, "LocationParseError", None)
+    if location_error is not None and isinstance(exc, location_error):
+        return PermanentDownloadError(message, code="invalid_url")
+    if isinstance(
+        exc,
+        (
+            urllib3_exceptions.IncompleteRead,
+            urllib3_exceptions.ProtocolError,
+            urllib3_exceptions.DecodeError,
+        ),
+    ):
+        return TransientDownloadError(message, code="incomplete")
+    if isinstance(exc, urllib3_exceptions.HTTPError):
+        return TransientDownloadError(message, code="connection")
+    return TransientDownloadError(message, code="connection")
+
+
 def error_from_os(exc: OSError, prefix: str = "") -> DownloadError:
     """Dosya sistemi hatasını tipli indirme hatasına çevirir."""
     message = f"{prefix}: {exc}" if prefix else str(exc)

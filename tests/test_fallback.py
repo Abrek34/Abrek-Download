@@ -33,6 +33,7 @@ def make_config(directory: str | Path, **values):
         "ssl_verify": True,
         "proxy": "",
         "cookies_file": "",
+        "allow_local_network": True,
     }
     data.update(values)
     return SimpleNamespace(
@@ -102,17 +103,31 @@ class FallbackUnitTests(unittest.TestCase):
                 "mp4",
                 ["-map", "0:v:0?"],
             )
+        self.addCleanup(downloader.cleanup)
         self.assertEqual(cmd[0], "/opt/ffmpeg")
+        # Kullanıcı proxy'si ve hassas başlıklar argv'ye girmez; ffmpeg
+        # yalnızca filtrelenmiş yerel guard proxy'sine yönlenir.
         self.assertIn("-http_proxy", cmd)
-        self.assertIn("http://127.0.0.1:8080", cmd)
+        proxy_url = cmd[cmd.index("-http_proxy") + 1]
+        self.assertTrue(proxy_url.startswith("http://127.0.0.1:"))
+        self.assertNotIn("127.0.0.1:8080", " ".join(cmd))
+        self.assertNotIn("-headers", cmd)
+        self.assertNotIn("Referer", " ".join(cmd))
         self.assertIn("-tls_verify", cmd)
         self.assertEqual(cmd[cmd.index("-tls_verify") + 1], "0")
         self.assertIn("-user_agent", cmd)
-        headers = cmd[cmd.index("-headers") + 1]
-        self.assertIn("Referer: https://site.test/watch/1", headers)
+        self.assertIn("-protocol_whitelist", cmd)
+        whitelist = cmd[cmd.index("-protocol_whitelist") + 1]
+        self.assertIn("http", whitelist)
+        self.assertIn("https", whitelist)
+        self.assertNotIn("file", whitelist)
         self.assertIn("-reconnect", cmd)
         self.assertIn("-progress", cmd)
         self.assertEqual(cmd[-1], str(self.out / "out.mp4"))
+        guard = downloader._guard_proxy
+        self.assertIsNotNone(guard)
+        headers = downloader._guard_headers("https://cdn.test/video.m3u8")
+        self.assertEqual(headers.get("Referer"), "https://site.test/watch/1")
 
     def test_nonstandard_hls_manifest_is_forced_as_hls_input(self):
         task = make_task(url="https://cdn.test/m3u/token", kind="hls")

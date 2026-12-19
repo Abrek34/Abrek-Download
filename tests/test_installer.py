@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
+import install_gui
 from core import installer as installer_module
 from core.config import PROJECT_DIR, VERSION
 from core.installer import (
@@ -119,6 +126,60 @@ class InstallerCommandTests(unittest.TestCase):
             ["bash", str(PROJECT_DIR / "install.sh"), "--prepare"],
         )
         self.assertFalse(any("curl" in part or "deno.land" in part for part in command))
+
+
+class DependencyDownloadTests(unittest.TestCase):
+    def test_wget_fallback_streams_through_byte_limit(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            fake_bin = temp / "bin"
+            fake_bin.mkdir()
+            marker = temp / "wget-wrote-unbounded-file"
+            curl = fake_bin / "curl"
+            curl.write_text("#!/bin/sh\nexit 22\n", encoding="utf-8")
+            wget = fake_bin / "wget"
+            wget.write_text(
+                "#!/bin/sh\n"
+                "output=\n"
+                "while [ \"$#\" -gt 0 ]; do\n"
+                "  if [ \"$1\" = \"-O\" ]; then shift; output=$1; break; fi\n"
+                "  shift\n"
+                "done\n"
+                "if [ \"$output\" = \"-\" ]; then\n"
+                "  exec \"$ABREK_TEST_PYTHON\" -c "
+                "'import sys; sys.stdout.buffer.write(b\"x\" * 1048576)'\n"
+                "fi\n"
+                f"printf oversized > \"$output\"\nprintf written > {str(marker)!r}\n",
+                encoding="utf-8",
+            )
+            curl.chmod(0o755)
+            wget.chmod(0o755)
+            destination = temp / "download.bin"
+            env = {
+                **os.environ,
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                "ABREK_TEST_PYTHON": sys.executable,
+            }
+            result = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    'source "$1"; abrek_download_file "$2" "$3" "$4" 10 32',
+                    "bash",
+                    str(root / "deps.sh"),
+                    sys.executable,
+                    "https://example.test/archive",
+                    str(destination),
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(destination.exists())
+            self.assertFalse(marker.exists())
 
 
 class InstallerDetectionTests(unittest.TestCase):
@@ -488,7 +549,7 @@ class InstallScriptTests(unittest.TestCase):
         bin_dir.mkdir()
         project = root / "project"
         (project / ".venv" / "bin").mkdir(parents=True)
-        for filename in ("install.sh", "deps.sh", "requirements.txt"):
+        for filename in ("install.sh", "deps.sh", "requirements.txt", "requirements.lock"):
             shutil.copy2(PROJECT_DIR / filename, project / filename)
 
         cert = root / "ca-certificates.crt"
@@ -562,7 +623,7 @@ class InstallScriptTests(unittest.TestCase):
         home.mkdir()
         project = root / "project"
         (project / ".venv" / "bin").mkdir(parents=True)
-        for filename in ("install.sh", "deps.sh", "requirements.txt"):
+        for filename in ("install.sh", "deps.sh", "requirements.txt", "requirements.lock"):
             shutil.copy2(PROJECT_DIR / filename, project / filename)
 
         cert = root / "ca-certificates.crt"
@@ -793,7 +854,7 @@ class InstallScriptTests(unittest.TestCase):
             root_path = Path(root)
             project = root_path / "project"
             (project / ".venv" / "bin").mkdir(parents=True)
-            for filename in ("install-gui.sh", "deps.sh", "requirements.txt"):
+            for filename in ("install-gui.sh", "deps.sh", "requirements.txt", "requirements.lock"):
                 shutil.copy2(PROJECT_DIR / filename, project / filename)
             bin_dir = root_path / "bin"
             bin_dir.mkdir()
@@ -917,6 +978,133 @@ class InstallScriptTests(unittest.TestCase):
             self.assertFalse(shortcut.exists())
 
 
+class InstallerProcessGroupTests(unittest.TestCase):
+    def _app(self):
+        app = install_gui.InstallerApp.__new__(install_gui.InstallerApp)
+        app._queue = queue.Queue()
+        app._proc = None
+        app._busy = False
+        app.root = mock.Mock()
+        return app
+
+    def test_run_worker_starts_new_session_and_reports_output(self):
+        app = self._app()
+        fake = mock.Mock()
+        fake.pid = 4321
+        fake.stdout = io.StringIO("kurulum satırı\n")
+        fake.wait.return_value = 0
+        with mock.patch.object(
+            install_gui.subprocess, "Popen", return_value=fake
+        ) as popen:
+            app._run_worker(["echo", "x"])
+        self.assertTrue(popen.call_args.kwargs.get("start_new_session"))
+        self.assertEqual(app._queue.get_nowait(), ("log", "kurulum satırı"))
+        self.assertEqual(app._queue.get_nowait(), ("finished", 0))
+
+    def test_terminate_worker_escalates_to_sigkill_for_process_group(self):
+        app = self._app()
+        fake = mock.Mock()
+        fake.pid = 4242
+        fake.poll.return_value = None
+        fake.wait.side_effect = [
+            subprocess.TimeoutExpired(cmd=["x"], timeout=0.01),
+            0,
+        ]
+        app._proc = fake
+        with mock.patch.object(install_gui.os, "killpg") as killpg:
+            app._terminate_worker(timeout=0.01)
+        self.assertEqual(
+            killpg.call_args_list,
+            [
+                mock.call(4242, signal.SIGTERM),
+                mock.call(4242, signal.SIGKILL),
+            ],
+        )
+
+    def test_on_close_requires_confirmation_when_busy_and_stops_worker(self):
+        app = self._app()
+        app._busy = True
+        fake = mock.Mock()
+        fake.pid = 4242
+        fake.poll.return_value = None
+        fake.wait.return_value = 0
+        app._proc = fake
+        with (
+            mock.patch.object(
+                install_gui,
+                "messagebox",
+                SimpleNamespace(askyesno=lambda *_args: False),
+                create=True,
+            ),
+            mock.patch.object(install_gui.os, "killpg") as killpg,
+        ):
+            app._on_close()
+        killpg.assert_not_called()
+        app.root.destroy.assert_not_called()
+
+        with (
+            mock.patch.object(
+                install_gui,
+                "messagebox",
+                SimpleNamespace(askyesno=lambda *_args: True),
+                create=True,
+            ),
+            mock.patch.object(install_gui.os, "killpg") as killpg,
+        ):
+            app._on_close()
+        killpg.assert_called_once_with(4242, signal.SIGTERM)
+        app.root.destroy.assert_called_once_with()
+
+    def test_process_group_termination_stops_grandchild(self):
+        if os.name != "posix" or not Path("/proc").is_dir():
+            self.skipTest("süreç grubu testi POSIX /proc gerektirir")
+        app = self._app()
+        script = (
+            "import subprocess, sys, time\n"
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "print(p.pid, flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        worker = threading.Thread(
+            target=app._run_worker,
+            args=([sys.executable, "-c", script],),
+            daemon=True,
+        )
+        worker.start()
+        child_pid = 0
+        deadline = time.time() + 8
+        while time.time() < deadline and not child_pid:
+            try:
+                kind, payload = app._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if kind == "log":
+                try:
+                    child_pid = int(str(payload).strip())
+                except ValueError:
+                    child_pid = 0
+            elif kind == "finished":
+                self.fail(f"Alt süreç beklenmedik şekilde bitti: {payload}")
+        self.assertGreater(child_pid, 0, "torun süreç kimliği alınamadı")
+        self.assertIsNotNone(app._proc)
+        app._terminate_worker(timeout=2.0)
+        worker.join(timeout=3.0)
+        self.assertFalse(worker.is_alive())
+        still_alive = True
+        for _ in range(40):
+            try:
+                fields = Path(f"/proc/{child_pid}/stat").read_text(
+                    encoding="utf-8", errors="replace"
+                ).rsplit(")", 1)[1].split()
+                still_alive = bool(fields and fields[0] != "Z")
+            except (OSError, IndexError):
+                still_alive = False
+            if not still_alive:
+                break
+            time.sleep(0.05)
+        self.assertFalse(still_alive, "torun süreç süreç grubuyla sonlandırılmadı")
+
+
 class DepsScriptTests(unittest.TestCase):
     def _run_download(self, args, *, path: Path, env_extra=None):
         bash = shutil.which("bash") or "bash"
@@ -1006,11 +1194,17 @@ class DepsScriptTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(dest.read_text(encoding="utf-8"), "python-yedek-üç\n")
 
-    def test_install_python_requirements_passes_pip_options(self):
+    def test_install_python_requirements_uses_locked_wheels_with_pip_options(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root)
             requirements = root_path / "requirements.txt"
-            requirements.write_text("yt-dlp[default]\n", encoding="utf-8")
+            requirements.write_text("yt-dlp[default]==2026.12.12\n", encoding="utf-8")
+            lock = root_path / "requirements.lock"
+            lock.write_text(
+                "yt-dlp[default]==2026.12.12 \\\n"
+                "    --hash=sha256:" + "0" * 64 + "\n",
+                encoding="utf-8",
+            )
             log = root_path / "pip.log"
             python = root_path / "python"
             python.write_text(
@@ -1045,13 +1239,17 @@ class DepsScriptTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+            safe_flags = (
+                "-m pip --isolated install --no-input "
+                "--disable-pip-version-check --no-deps "
+                "--only-binary=:all: --require-hashes"
+            )
             self.assertEqual(
                 log.read_text(encoding="utf-8").splitlines(),
                 [
                     "-m pip --version",
                     "-m pip --version",
-                    "-m pip install --upgrade pip",
-                    f"-m pip install --upgrade -r {requirements}",
+                    f"{safe_flags} --upgrade -r {lock}",
                 ],
             )
 
@@ -1077,10 +1275,187 @@ class DepsScriptTests(unittest.TestCase):
                 [
                     "-m pip --version",
                     "-m pip --version",
-                    "-m pip install --upgrade pip",
-                    f"-m pip install -r {requirements}",
+                    f"{safe_flags} -r {lock}",
                 ],
             )
+
+    def test_install_python_requirements_rejects_missing_or_symlinked_lock(self):
+        for case in ("missing", "symlink"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
+                root_path = Path(root)
+                requirements = root_path / "requirements.txt"
+                requirements.write_text("yt-dlp[default]==2026.12.12\n", encoding="utf-8")
+                lock = root_path / "requirements.lock"
+                if case == "symlink":
+                    target = root_path / "real.lock"
+                    target.write_text("yt-dlp[default]==2026.12.12\n", encoding="utf-8")
+                    lock.symlink_to(target)
+                log = root_path / "pip.log"
+                python = root_path / "python"
+                python.write_text(
+                    "#!/bin/bash\n"
+                    'printf \'%s\\n\' "$*" >> "$FAKE_PIP_LOG"\n'
+                    "exit 0\n",
+                    encoding="utf-8",
+                )
+                python.chmod(0o755)
+                bash = shutil.which("bash") or "bash"
+                script = (
+                    'source "$1"; shift; '
+                    "abrek_install_python_requirements \"$@\""
+                )
+                env = dict(os.environ)
+                env["FAKE_PIP_LOG"] = str(log)
+                result = subprocess.run(
+                    [
+                        bash,
+                        "-c",
+                        script,
+                        "bash",
+                        str(PROJECT_DIR / "deps.sh"),
+                        str(python),
+                        str(requirements),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Bağımlılık kilidi", result.stderr)
+                self.assertFalse(log.exists())
+
+    def test_requirements_lock_pins_direct_and_transitive_packages_with_hashes(self):
+        requirements_text = (PROJECT_DIR / "requirements.txt").read_text(encoding="utf-8")
+        lock_text = (PROJECT_DIR / "requirements.lock").read_text(encoding="utf-8")
+
+        direct = {}
+        for raw in requirements_text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            match = re.fullmatch(r"([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?==([^\s;]+)", line)
+            self.assertIsNotNone(match, f"requirements.txt satırı sabit değil: {line}")
+            direct[match.group(1).lower()] = match.group(2)
+        self.assertEqual(
+            set(direct),
+            {"yt-dlp", "requests", "imageio-ffmpeg", "pystray", "pillow"},
+        )
+
+        logical = []
+        buffer = ""
+        for raw in lock_text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.endswith("\\"):
+                buffer += line[:-1].strip() + " "
+                continue
+            logical.append((buffer + line).strip())
+            buffer = ""
+        self.assertEqual(buffer, "")
+
+        locked = {}
+        for entry in logical:
+            parts = re.split(r"\s+--hash=", entry)
+            head, digests = parts[0].strip(), parts[1:]
+            self.assertTrue(digests, f"kilit girdisinde hash yok: {head}")
+            for digest in digests:
+                self.assertRegex(digest.strip(), r"^sha256:[0-9a-f]{64}$")
+            match = re.fullmatch(
+                r"([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?==([^\s;]+)(?:\s*;.*)?",
+                head,
+            )
+            self.assertIsNotNone(match, f"kilit başlığı geçersiz: {head[:80]}")
+            name, version = match.group(1).lower(), match.group(2)
+            self.assertNotIn(name, locked, f"kilitte yinelenen paket: {name}")
+            locked[name] = version
+        for name, version in direct.items():
+            self.assertEqual(locked.get(name), version, f"{name} kilit sürümü uyuşmuyor")
+        for transitive in (
+            "brotli",
+            "certifi",
+            "charset-normalizer",
+            "idna",
+            "mutagen",
+            "pycryptodomex",
+            "pysocks",
+            "python-xlib",
+            "six",
+            "urllib3",
+            "websockets",
+            "yt-dlp-ejs",
+        ):
+            self.assertIn(transitive, locked)
+        self.assertNotIn("--extra-index-url", lock_text)
+        self.assertNotIn("--find-links", lock_text)
+        self.assertNotIn(" -e ", lock_text)
+        self.assertNotIn("git+", lock_text)
+
+    def test_python_deps_check_validates_locked_versions(self):
+        import importlib.metadata as metadata
+
+        bash = shutil.which("bash") or "bash"
+        source = str(PROJECT_DIR / "deps.sh")
+        requests_version = metadata.version("requests")
+        script = (
+            'source "$1"; shift; '
+            'ABREK_PYTHON_MODULES="requests"; '
+            'abrek_python_deps_check "$@"'
+        )
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            good = root_path / "good.lock"
+            good.write_text(
+                f"requests[socks]=={requests_version} ; python_version >= '3.11' \\\n"
+                f"    --hash=sha256:{'a' * 64}\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [bash, "-c", script, "bash", source, sys.executable, str(good)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.strip(), "")
+
+            bad = root_path / "bad.lock"
+            bad.write_text(
+                "requests==0.0.0 \\\n"
+                f"    --hash=sha256:{'b' * 64}\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [bash, "-c", script, "bash", source, sys.executable, str(bad)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("requests==0.0.0", result.stdout)
+
+            missing = root_path / "missing.lock"
+            result = subprocess.run(
+                [bash, "-c", script, "bash", source, sys.executable, str(missing)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(result.stdout.strip())
+
+    def test_update_script_uses_locked_installer_and_requires_python_311(self):
+        text = (PROJECT_DIR / "guncelle.sh").read_text(encoding="utf-8")
+        self.assertIn('abrek_python_version_ok "$PYTHON"', text)
+        self.assertIn("ABREK_MIN_PYTHON_VERSION", text)
+        self.assertIn(
+            'abrek_install_python_requirements .venv/bin/python "$PROJECT_DIR/requirements.txt" --upgrade',
+            text,
+        )
+        self.assertIn('abrek_python_deps_check .venv/bin/python', text)
+        self.assertNotIn("pip install --upgrade yt-dlp", text)
+        self.assertNotIn("pip install yt-dlp", text)
 
     def test_download_file_reports_failure_when_no_method_available(self):
         with tempfile.TemporaryDirectory() as root:
@@ -1093,6 +1468,20 @@ class DepsScriptTests(unittest.TestCase):
                 path=empty_bin,
             )
             self.assertNotEqual(result.returncode, 0)
+
+
+class CiWorkflowTests(unittest.TestCase):
+    def test_ci_uses_locked_hashed_requirements_and_deno_checks(self):
+        path = PROJECT_DIR / ".github" / "workflows" / "ci.yml"
+        if not path.is_file():
+            self.skipTest("CI iş akışı bu kopyada yok")
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("--require-hashes", text)
+        self.assertIn("-r requirements.lock", text)
+        self.assertNotIn("-r requirements.txt", text)
+        self.assertNotIn("pip install --upgrade pip", text)
+        self.assertIn("deno check", text)
+        self.assertIn('python-version: ["3.11", "3.13", "3.14"]', text)
 
 
 if __name__ == "__main__":

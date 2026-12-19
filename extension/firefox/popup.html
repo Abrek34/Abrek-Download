@@ -65,7 +65,10 @@
     <div style="margin-top: 6px; color: var(--muted); font-size: 11px; line-height: 1.45;">
       Uygulamadaki Ayarlar → Erişim anahtarı’nı kopyalayıp buraya yapıştırın. Yeni kurulumlarda anahtar otomatik üretilir.
     </div>
-    <input type="text" id="apiToken" placeholder="Ayarlar’daki erişim anahtarını buraya yapıştırın" autocomplete="off" spellcheck="false" style="width: 100%; margin-top: 6px; background: #0f131c; color: var(--text); border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; font: inherit; font-size: 11.5px; outline: none;">
+    <div class="token-row">
+      <input type="password" id="apiToken" placeholder="Ayarlar’daki erişim anahtarını buraya yapıştırın" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Erişim anahtarı">
+      <button type="button" id="toggleToken" class="link token-toggle" aria-label="Erişim anahtarını göster" aria-pressed="false">Göster</button>
+    </div>
   </section>
 
   <div id="toast" class="toast" role="status"></div>

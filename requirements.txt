@@ -1,5 +1,8 @@
-yt-dlp[default]>=2026.10.26
-requests[socks]>=2.31
-imageio-ffmpeg>=0.5.1
-pystray>=0.19.5
-Pillow>=10
+# Doğrudan bağımlılıklar sabit sürümlere kilitlidir.
+# Kurulum ve güncelleme, tüm doğrudan/dolaylı paketleri SHA-256 özetleriyle
+# sabitleyen requirements.lock dosyasını kullanır.
+yt-dlp[default]==2026.12.12
+requests[socks]==2.34.2
+imageio-ffmpeg==0.8.2
+pystray==0.19.5
+Pillow==13.0.0

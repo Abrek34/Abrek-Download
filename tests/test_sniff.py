@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import os
 import unittest
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
+
+from requests import Request
 
 os.environ["ABREK_LANG"] = "tr"
 
@@ -13,6 +18,8 @@ from core.sniff import (
     SniffedStream,
     build_download_candidates,
     fetch_hls_candidates,
+    create_session,
+    parse_dash_manifest,
     parse_hls_master,
     resolve_media_url,
     sniff_page,
@@ -286,6 +293,148 @@ class SniffPageTests(unittest.TestCase):
             pairs = fetch_hls_candidates("https://cdn.test/master.m3u8")
         self.assertTrue(pairs)
         self.assertTrue(pairs[0].url.endswith("/video/1080.m3u8"))
+
+
+class SniffPrivateTargetFilterTests(unittest.TestCase):
+    def test_sniff_text_filters_private_targets_by_default(self):
+        html = """
+        <video src="http://127.0.0.1/secret.mp4"></video>
+        <script>
+          var a = "http://localhost/private.m3u8";
+          var b = "http://192.168.1.20/lan.mp4";
+          var c = "https://cdn.test/public.mp4";
+        </script>
+        """
+        streams = sniff_text(html, "https://site.test/watch")
+        self.assertEqual([item.url for item in streams], ["https://cdn.test/public.mp4"])
+        allowed = sniff_text(
+            html, "https://site.test/watch", allow_private=True
+        )
+        urls = {item.url for item in allowed}
+        self.assertIn("http://127.0.0.1/secret.mp4", urls)
+        self.assertIn("http://localhost/private.m3u8", urls)
+        self.assertIn("http://192.168.1.20/lan.mp4", urls)
+
+    def test_parse_hls_master_filters_private_variants_and_audio(self):
+        text = """#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Private",DEFAULT=YES,URI="http://127.0.0.1/private.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Public",URI="audio/public.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=9999999,RESOLUTION=1920x1080,CODECS="avc1.640028",AUDIO="aud"
+http://10.0.0.7/secret.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,CODECS="avc1.4d401f",AUDIO="aud"
+video/720.m3u8
+"""
+        base = "https://cdn.test/hls/master.m3u8"
+        pairs = parse_hls_master(text, base)
+        self.assertTrue(pairs)
+        for pair in pairs:
+            for url in (pair.url, pair.audio_url):
+                self.assertTrue(url.startswith("https://cdn.test/"), url)
+        self.assertEqual(pairs[0].url, "https://cdn.test/hls/video/720.m3u8")
+        self.assertEqual(pairs[0].audio_url, "https://cdn.test/hls/audio/public.m3u8")
+
+        relaxed = parse_hls_master(text, base, allow_private=True)
+        self.assertEqual(relaxed[0].url, "http://10.0.0.7/secret.m3u8")
+        self.assertEqual(relaxed[0].audio_url, "http://127.0.0.1/private.m3u8")
+
+    def test_parse_dash_manifest_filters_private_representations(self):
+        mpd = """<?xml version="1.0"?>
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011">
+          <Period>
+            <AdaptationSet mimeType="video/mp4" contentType="video">
+              <Representation id="vpub" bandwidth="1000" width="1280" height="720" codecs="avc1.4d401f">
+                <BaseURL>https://cdn.test/video.mp4</BaseURL>
+              </Representation>
+              <Representation id="vpriv" bandwidth="9999" width="1920" height="1080" codecs="avc1.640028">
+                <BaseURL>http://127.0.0.1/secret.mp4</BaseURL>
+              </Representation>
+            </AdaptationSet>
+            <AdaptationSet mimeType="audio/mp4" contentType="audio">
+              <Representation id="apriv" bandwidth="256000" codecs="mp4a.40.2">
+                <BaseURL>http://192.168.1.9/audio.m4a</BaseURL>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"""
+        base = "https://cdn.test/dash/manifest.mpd"
+        candidates = parse_dash_manifest(mpd, base)
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0].url, "https://cdn.test/video.mp4")
+        self.assertEqual(candidates[0].audio_url, "")
+        relaxed = parse_dash_manifest(mpd, base, allow_private=True)
+        self.assertEqual(relaxed[0].url, "http://127.0.0.1/secret.mp4")
+        self.assertEqual(relaxed[0].audio_url, "http://192.168.1.9/audio.m4a")
+
+    def test_sniff_page_blocks_private_targets_without_fetch(self):
+        with mock.patch("core.sniff.fetch_text") as fetch:
+            self.assertEqual(sniff_page("http://127.0.0.1/watch"), [])
+            fetched = sniff_page("http://127.0.0.1/master.m3u8")
+        self.assertEqual(fetched, [])
+        fetch.assert_not_called()
+
+    def test_sniff_page_skips_private_iframe(self):
+        page = (
+            '<html><iframe src="http://127.0.0.1/embed"></iframe></html>',
+            "https://site.test/watch",
+            "text/html",
+        )
+        with mock.patch(
+            "core.sniff.fetch_text", return_value=page
+        ) as fetch:
+            self.assertEqual(sniff_page("https://site.test/watch"), [])
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_fetch_candidates_propagates_allow_local_network(self):
+        master = """#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",DEFAULT=YES,URI="http://127.0.0.1/a.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=640x360,CODECS="avc1.4d401f",AUDIO="aud"
+http://127.0.0.1/v.m3u8
+"""
+        denied = SimpleNamespace(get=lambda *_a: False)
+        allowed = SimpleNamespace(get=lambda *_a: True)
+        with mock.patch(
+            "core.sniff.fetch_text",
+            return_value=(master, "http://127.0.0.1/master.m3u8", "application/vnd.apple.mpegurl"),
+        ):
+            self.assertEqual(fetch_hls_candidates("http://127.0.0.1/master.m3u8", config=denied), [])
+            pairs = fetch_hls_candidates("http://127.0.0.1/master.m3u8", config=allowed)
+        self.assertEqual(pairs[0].url, "http://127.0.0.1/v.m3u8")
+        self.assertEqual(pairs[0].audio_url, "http://127.0.0.1/a.m3u8")
+
+
+
+class SniffSessionCookieTests(unittest.TestCase):
+    def test_create_session_enforces_host_only_cookie_policy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cookie_file = Path(directory) / "cookies.txt"
+            cookie_file.write_text(
+                "# Netscape HTTP Cookie File\n"
+                "cdn.example.com\tFALSE\t/\tFALSE\t0\thostonly\tHOST\n"
+                ".example.com\tTRUE\t/\tFALSE\t0\tshared\tSHARED\n",
+                encoding="utf-8",
+            )
+            values = {
+                "cookies_file": str(cookie_file),
+                "ssl_verify": True,
+                "proxy": "",
+            }
+            config = SimpleNamespace(
+                get=lambda key, default=None: values.get(key, default)
+            )
+            session = create_session(config)
+            try:
+                exact = session.prepare_request(
+                    Request("GET", "https://cdn.example.com/video.mp4")
+                )
+                self.assertIn("hostonly=HOST", exact.headers.get("Cookie", ""))
+                self.assertIn("shared=SHARED", exact.headers.get("Cookie", ""))
+                sub = session.prepare_request(
+                    Request("GET", "https://sub.cdn.example.com/video.mp4")
+                )
+                self.assertNotIn("hostonly", sub.headers.get("Cookie", ""))
+                self.assertIn("shared=SHARED", sub.headers.get("Cookie", ""))
+            finally:
+                session.close()
 
 
 if __name__ == "__main__":

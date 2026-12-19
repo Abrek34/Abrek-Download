@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import queue
 import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -658,6 +659,7 @@ class InstallerApp:
 
     def _run_worker(self, command: list[str]) -> None:
         code = 1
+        process: subprocess.Popen | None = None
         try:
             process = subprocess.Popen(
                 command,
@@ -668,6 +670,7 @@ class InstallerApp:
                 text=True,
                 bufsize=1,
                 env={**os.environ, "PYTHONUNBUFFERED": "1"},
+                start_new_session=True,
             )
             self._proc = process
             if process.stdout is not None:
@@ -681,6 +684,11 @@ class InstallerApp:
             code = 1
         finally:
             self._proc = None
+            if process is not None and process.stdout is not None:
+                try:
+                    process.stdout.close()
+                except OSError:
+                    pass
         self._queue.put(("finished", code))
 
     def _on_finished(self, code: int) -> None:
@@ -741,10 +749,52 @@ class InstallerApp:
         self.log_text.configure(state="disabled")
 
     # ------------------------------------------------------------------ misc
+    def _terminate_worker(self, timeout: float = 2.0) -> None:
+        """Çalışan kurulum/güncelleme süreç grubunu sonlandırır."""
+        process = getattr(self, "_proc", None)
+        if process is None:
+            return
+        try:
+            if process.poll() is not None:
+                return
+        except (AttributeError, OSError):
+            pass
+        pid = getattr(process, "pid", None)
+
+        def signal_group(sig: int) -> None:
+            if pid:
+                try:
+                    os.killpg(pid, sig)
+                    return
+                except ProcessLookupError:
+                    return
+                except OSError:
+                    pass
+            try:
+                if sig == signal.SIGKILL:
+                    process.kill()
+                else:
+                    process.terminate()
+            except (AttributeError, OSError):
+                pass
+
+        signal_group(signal.SIGTERM)
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            signal_group(signal.SIGKILL)
+            try:
+                process.wait(timeout=1.0)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        except (AttributeError, OSError):
+            pass
+
     def _on_close(self) -> None:
         if self._busy:
             if not messagebox.askyesno(tr("msg.close_busy_title"), tr("msg.close_busy")):
                 return
+        self._terminate_worker()
         self.root.destroy()
 
     def run(self) -> None:

@@ -112,7 +112,11 @@ video.m3u8
 
     def test_probe_with_ytdlp_runs_as_instance_method_with_config(self):
         manager = DownloadManager.__new__(DownloadManager)
-        manager.config = {"ssl_verify": True, "proxy": ""}
+        manager.config = {
+            "ssl_verify": True,
+            "proxy": "",
+            "allow_local_network": True,
+        }
         payload = {
             "formats": [
                 {"video_ext": "mp4", "audio_ext": "none", "height": 1080},
@@ -138,14 +142,53 @@ video.m3u8
         self.assertEqual(probe.source, "yt-dlp")
         command = run.call_args.args[0]
         self.assertIn("https://example.test/video", command)
-        self.assertTrue(
-            any("Referer:https://example.test/page" in part for part in command)
-        )
+        self.assertNotIn("Referer:", " ".join(command))
+        self.assertIn("--config-locations", command)
+        config_index = command.index("--config-locations")
+        config_path = command[config_index + 1]
+        self.assertFalse(os.path.exists(config_path))
         self.assertEqual(run.call_args.kwargs["timeout"], 45)
+
+    def test_probe_with_ytdlp_writes_referer_to_private_config_only(self):
+        import stat
+        from pathlib import Path
+
+        manager = DownloadManager.__new__(DownloadManager)
+        manager.config = {
+            "ssl_verify": True,
+            "proxy": "",
+            "allow_local_network": True,
+        }
+        payload = {
+            "formats": [{"video_ext": "mp4", "audio_ext": "none", "height": 720}],
+            "title": "Örnek",
+        }
+        captured = {}
+
+        def fake_run(command, **kwargs):
+            index = command.index("--config-locations")
+            path = Path(command[index + 1])
+            captured["mode"] = stat.S_IMODE(os.stat(path).st_mode)
+            captured["text"] = path.read_text(encoding="utf-8")
+            return SimpleNamespace(
+                returncode=0, stdout=json.dumps(payload), stderr=""
+            )
+
+        with mock.patch("core.manager.subprocess.run", side_effect=fake_run):
+            probe = manager._probe_with_ytdlp(
+                "https://example.test/video",
+                "https://example.test/page?token=REF_SECRET",
+            )
+        self.assertIsNotNone(probe)
+        self.assertEqual(captured["mode"], 0o600)
+        self.assertIn(
+            "Referer:https://example.test/page?token=REF_SECRET",
+            captured["text"],
+        )
 
     def test_probe_with_ytdlp_rejects_failed_process(self):
         manager = DownloadManager.__new__(DownloadManager)
-        manager.config = {}
+        manager.config = {"allow_local_network": True}
         completed = SimpleNamespace(returncode=1, stdout="", stderr="hata")
         with mock.patch("core.manager.subprocess.run", return_value=completed) as run:
             self.assertIsNone(

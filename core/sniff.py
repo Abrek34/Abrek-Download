@@ -11,19 +11,19 @@ from __future__ import annotations
 import html as html_lib
 import re
 from dataclasses import dataclass
-from http.cookiejar import MozillaCookieJar
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
 
-from .netguard import BlockedUrlError, safe_get, validate_url
+from .netguard import BlockedUrlError, safe_get, url_allowed, validate_url
 from .utils import (
     AUDIO_EXTENSIONS,
     USER_AGENT,
     cookies_file_path,
     is_http_url,
     is_junk_capture_url,
+    new_http_session,
     parse_xml_safe,
     requests_proxies,
     url_extension,
@@ -179,26 +179,21 @@ def _config_value(config: Any, key: str, default: Any = None) -> Any:
 
 def create_session(config: Any = None) -> requests.Session:
     """Çerez, proxy ve SSL ayarları uygulanmış bir HTTP oturumu oluşturur."""
-    session = requests.Session()
-    session.headers.update({"User-Agent": USER_AGENT})
     try:
-        session.verify = bool(_config_value(config, "ssl_verify", True))
+        verify = bool(_config_value(config, "ssl_verify", True))
     except Exception:
-        session.verify = True
+        verify = True
     try:
         proxies = requests_proxies(_config_value(config, "proxy", ""))
     except Exception:
         proxies = {}
-    if proxies:
-        session.proxies.update(proxies)
     cookie_path = cookies_file_path(_config_value(config, "cookies_file", ""))
-    if cookie_path:
-        try:
-            jar = MozillaCookieJar(cookie_path)
-            jar.load(ignore_discard=True, ignore_expires=True)
-            session.cookies.update(jar)
-        except Exception:
-            pass
+    session = new_http_session(
+        verify=verify,
+        proxies=proxies,
+        cookie_path=cookie_path,
+        user_agent=USER_AGENT,
+    )
     return session
 
 
@@ -367,8 +362,15 @@ def sniff_text(
     base_url: str,
     *,
     source: str = "page",
+    allow_private: bool = False,
 ) -> list[SniffedStream]:
-    """Metinden medya adreslerini çıkarır, sınıflandırır ve puanları."""
+    """Metinden medya adreslerini çıkarır, sınıflandırır ve puanları.
+
+    ``allow_private`` kapalıyken (varsayılan) özel/loopback IP ve yerel ana
+    makine adlarına işaret eden adresler elenir. DNS çözümü burada yapılmaz;
+    gerçek ağ istekleri ``fetch_text``/``safe_get`` katmanında çözümlü
+    doğrulanır.
+    """
     if not text or not base_url:
         return []
     decoded = _decode_escapes(text)
@@ -390,6 +392,8 @@ def sniff_text(
             continue
         url = resolve_media_url(base, cleaned)
         if not url:
+            continue
+        if not url_allowed(url, allow_private=allow_private, resolve=False):
             continue
         # Altyazı/embed/analitik gibi medya dosyası olmayan adresleri ele.
         # (Uzantısı gerçekten medya olan reklam CDN adresleri puanlamayla
@@ -526,6 +530,9 @@ def sniff_page(
     """Bir video sayfasının kaynağındaki medya bağlantılarını döner."""
     if not is_http_url(url):
         return []
+    allow_local = bool(_config_value(config, "allow_local_network", False))
+    if not url_allowed(url, allow_private=allow_local, resolve=False):
+        return []
     # Zaten medya/manifest adresi verilmişse doğrudan aday olarak dön.
     direct_kind = _kind_for_url(url)
     if direct_kind in {"hls", "dash"} or url_extension(url) in {
@@ -553,6 +560,8 @@ def sniff_page(
     if not text:
         return []
     base_url = final_url or url
+    if not url_allowed(base_url, allow_private=allow_local, resolve=False):
+        return []
     lowered_type = content_type.lower()
     head = text[:512].lstrip().lower()
     if "#extm3u" in head or "mpegurl" in lowered_type:
@@ -586,13 +595,17 @@ def sniff_page(
             )
         ]
 
-    streams = sniff_text(text, base_url, source="page")
+    streams = sniff_text(
+        text, base_url, source="page", allow_private=allow_local
+    )
     if not streams and follow_iframes:
         seen: set[str] = {base_url}
         frame_count = 0
         for match in _IFRAME_RE.finditer(html_lib.unescape(text)):
             frame_url = _resolve_any(base_url, match.group(1))
             if not frame_url or frame_url in seen:
+                continue
+            if not url_allowed(frame_url, allow_private=allow_local, resolve=False):
                 continue
             seen.add(frame_url)
             frame_count += 1
@@ -638,12 +651,15 @@ def build_download_candidates(
     streams: list[SniffedStream] | tuple[SniffedStream, ...],
     *,
     audio_only: bool = False,
+    allow_private: bool = False,
 ) -> list[DownloadCandidate]:
     """Taranan akışları sırayla denenecek indirme adaylarına dönüştürür."""
     unique: dict[str, SniffedStream] = {}
     order: list[str] = []
     for stream in streams or []:
         if not stream or not is_http_url(stream.url):
+            continue
+        if not url_allowed(stream.url, allow_private=allow_private, resolve=False):
             continue
         if stream.url not in unique:
             unique[stream.url] = stream
@@ -665,7 +681,11 @@ def build_download_candidates(
         audio = str(audio_url or "").strip()
         if not is_http_url(video):
             return
+        if not url_allowed(video, allow_private=allow_private, resolve=False):
+            return
         if audio and (not is_http_url(audio) or audio == video):
+            audio = ""
+        if audio and not url_allowed(audio, allow_private=allow_private, resolve=False):
             audio = ""
         key = (video, audio)
         if key in seen:
@@ -744,6 +764,7 @@ def parse_hls_master(
     base_url: str,
     *,
     quality: str = "best",
+    allow_private: bool = False,
 ) -> list[DownloadCandidate]:
     """HLS master listesindeki ayrı ses/görüntü parçalarını eşleştirir.
 
@@ -767,7 +788,9 @@ def parse_hls_master(
             if attrs.get("TYPE", "").upper() != "AUDIO" or not attrs.get("URI"):
                 continue
             url = resolve_media_url(base_url, attrs.get("URI", ""))
-            if not url:
+            if not url or not url_allowed(
+                url, allow_private=allow_private, resolve=False
+            ):
                 continue
             media_audio.append(
                 _HlsAudio(
@@ -790,7 +813,9 @@ def parse_hls_master(
             uri = next_line
             break
         url = resolve_media_url(base_url, uri)
-        if not url:
+        if not url or not url_allowed(
+            url, allow_private=allow_private, resolve=False
+        ):
             continue
         width, height = _resolution(attrs.get("RESOLUTION", ""))
         codecs = attrs.get("CODECS", "")
@@ -835,7 +860,12 @@ def parse_hls_master(
         audio_seen: set[str] = set()
 
         def add_audio(url: str) -> None:
-            if url and is_http_url(url) and url not in audio_seen:
+            if (
+                url
+                and is_http_url(url)
+                and url not in audio_seen
+                and url_allowed(url, allow_private=allow_private, resolve=False)
+            ):
                 audio_seen.add(url)
                 audio_candidates.append(
                     DownloadCandidate(url=url, audio_url="", kind="hls")
@@ -862,6 +892,10 @@ def parse_hls_master(
 
     def add(video_url: str, audio_url: str) -> None:
         if not video_url or not audio_url or video_url == audio_url:
+            return
+        if not url_allowed(video_url, allow_private=allow_private, resolve=False):
+            return
+        if not url_allowed(audio_url, allow_private=allow_private, resolve=False):
             return
         key = (video_url, audio_url)
         if key in seen:
@@ -896,6 +930,7 @@ def fetch_hls_candidates(
     """Bir HLS master adresini indirip ayrı ses/görüntü çiftlerini döner."""
     if not is_http_url(url):
         return []
+    allow_local = bool(_config_value(config, "allow_local_network", False))
     text, final_url, content_type = fetch_text(
         url,
         config=config,
@@ -909,7 +944,15 @@ def fetch_hls_candidates(
     lowered = content_type.lower()
     if "#EXTM3U" not in text[:512].upper() and "mpegurl" not in lowered:
         return []
-    return parse_hls_master(text, final_url or url, quality=quality)
+    base_url = final_url or url
+    if not url_allowed(base_url, allow_private=allow_local, resolve=False):
+        return []
+    return parse_hls_master(
+        text,
+        base_url,
+        quality=quality,
+        allow_private=allow_local,
+    )
 
 
 # ------------------------------------------------------------------ DASH (MPD)
@@ -942,6 +985,7 @@ def parse_dash_manifest(
     base_url: str,
     *,
     quality: str = "best",
+    allow_private: bool = False,
 ) -> list[DownloadCandidate]:
     """DASH MPD manifestinden ayrı video/ses temsillerini eşleştirir.
 
@@ -1003,6 +1047,8 @@ def parse_dash_manifest(
                 url = urljoin(adaptation_base, rep_base_text)
                 if not is_http_url(url):
                     continue
+                if not url_allowed(url, allow_private=allow_private, resolve=False):
+                    continue
                 mime = (attrs.get("mimetype") or "").lower()
                 content_type = (attrs.get("contenttype") or "").lower()
                 codecs = attrs.get("codecs") or ""
@@ -1061,7 +1107,11 @@ def parse_dash_manifest(
     def add(video_url: str, audio_url: str = "") -> None:
         if not is_http_url(video_url):
             return
+        if not url_allowed(video_url, allow_private=allow_private, resolve=False):
+            return
         audio = audio_url if is_http_url(audio_url) and audio_url != video_url else ""
+        if audio and not url_allowed(audio, allow_private=allow_private, resolve=False):
+            audio = ""
         key = (video_url, audio)
         if key in seen:
             return
@@ -1117,6 +1167,7 @@ def fetch_dash_candidates(
     """Bir DASH MPD adresini indirip ayrı video/ses çiftlerini döner."""
     if not is_http_url(url):
         return []
+    allow_local = bool(_config_value(config, "allow_local_network", False))
     text, final_url, content_type = fetch_text(
         url,
         config=config,
@@ -1129,4 +1180,12 @@ def fetch_dash_candidates(
         return []
     if "<MPD" not in text[:4096]:
         return []
-    return parse_dash_manifest(text, final_url or url, quality=quality)
+    base_url = final_url or url
+    if not url_allowed(base_url, allow_private=allow_local, resolve=False):
+        return []
+    return parse_dash_manifest(
+        text,
+        base_url,
+        quality=quality,
+        allow_private=allow_local,
+    )

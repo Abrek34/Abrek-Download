@@ -16,6 +16,8 @@ from core.config import (
     _xdg_dir,
     _xdg_download_dir,
     generate_api_token,
+    is_valid_api_token,
+    normalize_api_token,
 )
 
 
@@ -136,6 +138,7 @@ class ConfigValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config = Config(Path(directory) / "config.json")
         self.assertFalse(config.get("allow_local_network"))
+        self.assertFalse(config.get("allow_remote_components"))
         self.assertFalse(config.get("organize_by_type"))
         self.assertFalse(config.get("allow_silent_video"))
         self.assertFalse(config.get("close_to_tray"))
@@ -214,21 +217,50 @@ class ApiTokenConfigTests(unittest.TestCase):
             reloaded = Config(path)
             self.assertEqual(reloaded.get("api_token"), token)
 
-    def test_existing_config_without_token_is_not_rewritten(self):
+    def test_existing_config_without_token_migrates_and_rewrites(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
             path.write_text(json.dumps({"theme": "light"}), encoding="utf-8")
-            before = path.read_text(encoding="utf-8")
             config = Config(path)
-            self.assertEqual(config.get("api_token"), "")
-            self.assertEqual(path.read_text(encoding="utf-8"), before)
+            token = config.get("api_token")
+            self.assertTrue(is_valid_api_token(token))
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(stored["api_token"], token)
+            self.assertEqual(stored["theme"], "light")
 
-    def test_existing_config_with_empty_token_stays_empty(self):
+    def test_existing_config_with_empty_token_is_migrated(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
             path.write_text(json.dumps({"api_token": ""}), encoding="utf-8")
             config = Config(path)
-            self.assertEqual(config.get("api_token"), "")
+            token = config.get("api_token")
+            self.assertTrue(is_valid_api_token(token))
+            self.assertEqual(
+                json.loads(path.read_text(encoding="utf-8"))["api_token"],
+                token,
+            )
+
+    def test_invalid_tokens_are_rejected_and_replaced(self):
+        for bad in (
+            "short",
+            "has space inside",
+            "line\nbreak-token",
+            "tab\tcharacter",
+            "x" * 5000,
+            "       ",
+        ):
+            with self.subTest(token=bad):
+                self.assertFalse(is_valid_api_token(bad))
+                self.assertEqual(normalize_api_token(bad), "")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps({"api_token": "secret"}), encoding="utf-8")
+            config = Config(path)
+            self.assertNotEqual(config.get("api_token"), "secret")
+            self.assertTrue(is_valid_api_token(config.get("api_token")))
+            config.update({"api_token": "bad token with spaces"})
+            self.assertTrue(is_valid_api_token(config.get("api_token")))
+            self.assertNotEqual(config.get("api_token"), "bad token with spaces")
 
     def test_ensure_api_token_generates_once_and_persists(self):
         with tempfile.TemporaryDirectory() as directory:

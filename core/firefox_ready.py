@@ -12,6 +12,8 @@ altında saklanır.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import io
 import json
 import logging
@@ -36,6 +38,10 @@ from .i18n import current_language, t
 log = logging.getLogger("videoavci.firefox_ready")
 
 GECKODRIVER_VERSION = "v0.37.1"
+GECKODRIVER_SHA256 = {
+    "linux64": "e815130ea95983e162ae91843b48d3a3ce991735635fce83a647afde21e09f7e",
+    "linux-aarch64": "8fd90b951422fbad5b56539fb344dff66eb3f986d615d8d6fde9f1f62dad610c",
+}
 GECKODRIVER_MAX_ARCHIVE_BYTES = 16 * 1024 * 1024
 GECKODRIVER_MAX_MEMBERS = 64
 GECKODRIVER_MAX_BINARY_BYTES = 32 * 1024 * 1024
@@ -81,6 +87,24 @@ def _notify(progress: ProgressCallback | None, message: str) -> None:
 def _state_dirs() -> None:
     for directory in (GECKODRIVER_DIR, LOG_DIR, XPI_PATH.parent, FIREFOX_ADBLOCK_DIR):
         directory.mkdir(parents=True, exist_ok=True)
+    for directory in (STATE_DIR, GECKODRIVER_DIR, LOG_DIR, FIREFOX_ADBLOCK_DIR):
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+
+
+def _open_private_append(path: Path):
+    """Günlük/durum dosyasını yalnızca sahibinin erişebileceği izinle açar."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(
+        str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600
+    )
+    try:
+        os.fchmod(descriptor, 0o600)
+    except OSError:
+        pass
+    return os.fdopen(descriptor, "ab", buffering=0)
 
 
 def _firefox_version(path: str) -> str:
@@ -166,6 +190,20 @@ def geckodriver_download_url(timeout: float = 20.0) -> str:
     )
 
 
+def hmac_compare(actual: str, expected: str) -> bool:
+    """Özetleri sabit zamanda karşılaştırır."""
+    return hmac.compare_digest(str(actual), str(expected))
+
+
+def geckodriver_archive_sha256() -> str:
+    """Sabitlenmiş geckodriver arşivinin beklenen SHA-256 özetini döner."""
+    asset = _asset_name()
+    expected = GECKODRIVER_SHA256.get(asset, "")
+    if not expected:
+        raise RuntimeError(t("firefox.geckodriver.unsupported_arch", arch=asset))
+    return expected
+
+
 def _version_output(path: str) -> str:
     try:
         result = subprocess.run(
@@ -207,6 +245,10 @@ def download_geckodriver(
         raise RuntimeError(
             t("firefox.geckodriver.download_failed", error=exc)
         ) from exc
+    expected_sha256 = geckodriver_archive_sha256()
+    actual_sha256 = hashlib.sha256(data).hexdigest()
+    if not hmac_compare(actual_sha256, expected_sha256):
+        raise RuntimeError(t("firefox.geckodriver.checksum_mismatch"))
     try:
         with tarfile.open(fileobj=io.BytesIO(bytes(data)), mode="r:gz") as archive:
             member = None
@@ -546,13 +588,21 @@ def build_xpi(project_dir: Path = PROJECT_DIR) -> Path:
         raise RuntimeError(t("firefox.extension.not_found", source=source))
     destination = Path(project_dir) / "dist" / "Abrek-Download-firefox.xpi"
     destination.parent.mkdir(parents=True, exist_ok=True)
-    files = [
-        path
-        for path in sorted(source.rglob("*"))
-        if path.is_file()
-        and "__pycache__" not in path.parts
-        and not path.name.startswith(".")
-    ]
+    source_root = source.resolve()
+    files = []
+    for path in sorted(source.rglob("*")):
+        if (
+            "__pycache__" in path.parts
+            or path.name.startswith(".")
+            or path.is_symlink()
+            or not path.is_file()
+        ):
+            continue
+        try:
+            path.resolve().relative_to(source_root)
+        except ValueError:
+            continue
+        files.append(path)
     handle = tempfile.NamedTemporaryFile(
         prefix=".abrek-xpi-",
         suffix=".xpi",
@@ -642,6 +692,10 @@ def _save_state(state: dict) -> None:
         json.dumps(state, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    try:
+        os.chmod(temporary, 0o600)
+    except OSError:
+        pass
     os.replace(temporary, READY_STATE)
 
 
@@ -822,7 +876,7 @@ def launch_firefox_ready(
         _rotate_log()
         port = _free_port()
         _notify(progress, t("firefox.launch.preparing"))
-        with READY_LOG.open("ab", buffering=0) as log_handle:
+        with _open_private_append(READY_LOG) as log_handle:
             log_handle.write(
                 (
                     "\n--- "

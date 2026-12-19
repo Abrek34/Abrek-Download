@@ -15,8 +15,10 @@ os.environ["ABREK_LANG"] = "tr"
 from unittest import mock
 
 from core.utils import (
+    MAX_COOKIE_FILE_BYTES,
     atomic_write_json,
     clean_error,
+    cookies_file_path,
     diagnose_error,
     filename_from_url,
     first_url_argument,
@@ -30,8 +32,10 @@ from core.utils import (
     is_manifest_url,
     is_transient_error,
     is_youtube_url,
+    load_cookie_jar,
     load_json,
     looks_like_playlist_url,
+    new_http_session,
     normalize_url,
     parse_eta_text,
     parse_number,
@@ -318,9 +322,37 @@ class RedactionTests(unittest.TestCase):
         self.assertEqual(redact_url("bozuk url"), "bozuk url")
 
     def test_redact_url_respects_max_length(self):
-        result = redact_url("https://cdn.test/" + "a" * 200, max_length=40)
+        result = redact_url(
+            "https://cdn.test/" + "/".join(["video"] * 20), max_length=40
+        )
         self.assertLessEqual(len(result), 40)
         self.assertTrue(result.endswith("…"))
+
+    def test_redact_url_masks_path_tokens_and_preserves_normal_segments(self):
+        raw = (
+            "https://cdn.test/m3u/AbCdEf1234567890"
+            "/token/GIZLI123/sig/IMZA456/video.mp4"
+        )
+        redacted = redact_url(raw)
+        self.assertNotIn("AbCdEf1234567890", redacted)
+        self.assertNotIn("GIZLI123", redacted)
+        self.assertNotIn("IMZA456", redacted)
+        self.assertIn("/m3u/***", redacted)
+        self.assertIn("/video.mp4", redacted)
+        opaque = redact_url("https://cdn.test/a/" + "A1b2C3d4" * 5)
+        self.assertNotIn("A1b2C3d4", opaque)
+        self.assertIn("https://cdn.test/a/***", opaque)
+
+    def test_redact_text_masks_inline_and_quoted_headers(self):
+        text = (
+            "headers={'Authorization': 'Bearer GIZLI1', 'Cookie': 'session=GIZLI2', "
+            "'X-Abrek-Token': 'GIZLI3'} normal\n"
+            "Proxy-Authorization: Basic GIZLI4\n"
+        )
+        redacted = redact_text(text)
+        for secret in ("GIZLI1", "GIZLI2", "GIZLI3", "GIZLI4"):
+            self.assertNotIn(secret, redacted)
+        self.assertIn("Proxy-Authorization: ***", redacted)
 
     def test_redact_text_masks_embedded_urls_and_header_lines(self):
         text = (
@@ -335,6 +367,125 @@ class RedactionTests(unittest.TestCase):
         self.assertNotIn("pass", redacted)
         self.assertIn("Authorization: ***", redacted)
         self.assertIn("normal satır", redacted)
+
+
+class CookieFileSecurityTests(unittest.TestCase):
+    def _cookies_dir(self):
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        return Path(tempdir.name)
+
+    def test_cookies_file_path_accepts_regular_small_readable_file(self):
+        path = self._cookies_dir() / "cookies.txt"
+        path.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+        os.chmod(path, 0o600)
+        with self.assertNoLogs("videoavci.utils", level="WARNING"):
+            self.assertEqual(cookies_file_path(str(path)), str(path))
+
+    def test_world_readable_cookie_file_warns_without_leaking_path(self):
+        directory = self._cookies_dir()
+        path = directory / "secret-cookies.txt"
+        path.write_text(
+            "# Netscape HTTP Cookie File\n"
+            "cdn.example.com\tFALSE\t/\tFALSE\t0\tsession\tTOP_SECRET\n",
+            encoding="utf-8",
+        )
+        os.chmod(path, 0o644)
+        with self.assertLogs("videoavci.utils", level="WARNING") as logs:
+            self.assertEqual(cookies_file_path(str(path)), str(path))
+        text = "\n".join(logs.output)
+        self.assertIn("chmod 600", text)
+        self.assertIn("0644", text)
+        self.assertNotIn(str(path), text)
+        self.assertNotIn("secret-cookies", text)
+        self.assertNotIn("TOP_SECRET", text)
+        # Aynı dosya için tekrar tekrar uyarı üretilmez.
+        with self.assertNoLogs("videoavci.utils", level="WARNING"):
+            self.assertEqual(cookies_file_path(str(path)), str(path))
+
+    def test_cookies_file_path_rejects_missing_oversized_and_unsafe_files(self):
+        directory = self._cookies_dir()
+        self.assertEqual(cookies_file_path(""), "")
+        self.assertEqual(cookies_file_path(str(directory / "yok.txt")), "")
+        self.assertEqual(cookies_file_path(str(directory)), "")
+
+        oversized = directory / "big.txt"
+        with oversized.open("wb") as handle:
+            handle.truncate(MAX_COOKIE_FILE_BYTES + 1)
+        self.assertEqual(cookies_file_path(str(oversized)), "")
+
+        world_writable = directory / "writable.txt"
+        world_writable.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+        os.chmod(world_writable, 0o666)
+        self.assertEqual(cookies_file_path(str(world_writable)), "")
+
+        target = directory / "target.txt"
+        target.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+        link = directory / "link.txt"
+        os.symlink(target, link)
+        self.assertEqual(cookies_file_path(str(link)), "")
+
+        if hasattr(os, "mkfifo"):
+            fifo = directory / "cookies.fifo"
+            os.mkfifo(fifo)
+            self.assertEqual(cookies_file_path(str(fifo)), "")
+
+    def test_load_cookie_jar_rejects_malformed_and_symlinked_content(self):
+        directory = self._cookies_dir()
+        malformed = directory / "broken.txt"
+        malformed.write_text("not a netscape cookie file\n", encoding="utf-8")
+        self.assertIsNone(load_cookie_jar(str(malformed)))
+
+        broken_rows = directory / "broken-rows.txt"
+        broken_rows.write_text(
+            "# Netscape HTTP Cookie File\nonly-one-column\n", encoding="utf-8"
+        )
+        self.assertIsNone(load_cookie_jar(str(broken_rows)))
+
+        target = directory / "valid.txt"
+        target.write_text(
+            "# Netscape HTTP Cookie File\n"
+            "cdn.example.com\tFALSE\t/\tFALSE\t0\thostonly\tHOST\n",
+            encoding="utf-8",
+        )
+        link = directory / "link.txt"
+        os.symlink(target, link)
+        self.assertIsNone(load_cookie_jar(str(link)))
+        jar = load_cookie_jar(str(target))
+        self.assertIsNotNone(jar)
+        self.assertEqual(len(jar), 1)
+
+    def test_strict_session_keeps_host_only_cookie_off_subdomains(self):
+        from requests import Request
+
+        directory = self._cookies_dir()
+        cookie_file = directory / "cookies.txt"
+        cookie_file.write_text(
+            "# Netscape HTTP Cookie File\n"
+            "cdn.example.com\tFALSE\t/\tFALSE\t0\thostonly\tHOST\n"
+            ".example.com\tTRUE\t/\tFALSE\t0\tshared\tSHARED\n",
+            encoding="utf-8",
+        )
+        session = new_http_session(cookie_path=str(cookie_file))
+        exact = session.prepare_request(Request("GET", "https://cdn.example.com/v.mp4"))
+        self.assertIn("hostonly=HOST", exact.headers.get("Cookie", ""))
+        self.assertIn("shared=SHARED", exact.headers.get("Cookie", ""))
+
+        sub = session.prepare_request(
+            Request("GET", "https://sub.cdn.example.com/v.mp4")
+        )
+        self.assertNotIn("hostonly", sub.headers.get("Cookie", ""))
+        self.assertIn("shared=SHARED", sub.headers.get("Cookie", ""))
+
+        other = session.prepare_request(Request("GET", "https://other.test/v.mp4"))
+        self.assertNotIn("hostonly", other.headers.get("Cookie", ""))
+        self.assertNotIn("shared", other.headers.get("Cookie", ""))
+        self.assertNotIn("Cookie", other.headers)
+
+        # Yönlendirme sırasında rebuild_proxies sıkı başlığı yeniden kurar.
+        sub.headers["Cookie"] = "hostonly=LEAK"
+        session.rebuild_proxies(sub, None)
+        self.assertNotIn("hostonly", sub.headers.get("Cookie", ""))
 
 
 class MediaCategoryTests(unittest.TestCase):

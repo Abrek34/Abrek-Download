@@ -5,13 +5,16 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from .binaries import ytdlp_ffmpeg_args
 from .config import PARTS_DIR
@@ -22,7 +25,9 @@ from .errors import (
     error_from_message,
     error_from_os,
 )
+from .guard_proxy import GuardProxy, GuardProxyError, safe_subprocess_env
 from .i18n import t
+from .netguard import BlockedUrlError, validate_url
 from .utils import (
     USER_AGENT,
     clean_error,
@@ -31,7 +36,6 @@ from .utils import (
     is_http_url,
     is_manifest_url,
     is_youtube_url,
-    normalize_proxy,
     parse_eta_text,
     parse_number,
     parse_percent,
@@ -92,6 +96,53 @@ def ytdlp_base_command() -> list[str]:
     return [sys.executable, "-m", "yt_dlp", "--ignore-config"]
 
 
+@contextmanager
+def secure_header_config(headers: dict[str, str] | None = None):
+    """Hassas HTTP başlıklarını 0600 geçici yt-dlp config dosyasıyla geçirir.
+
+    ``--add-header`` doğrudan komut satırına yazılırsa aynı kullanıcıdaki
+    süreçler ve süreç izleme araçları değeri ``/proc/<pid>/cmdline``
+    üzerinden okuyabilir. Bu yardımcı başlıkları yalnızca süreç sahibinin
+    okuyabildiği geçici bir dosyaya yazar; yt-dlp dosyayı
+    ``--config-locations`` ile yükler. Başlık yoksa argv değişmez.
+    """
+    clean: list[tuple[str, str]] = []
+    for name, value in (headers or {}).items():
+        header = str(name or "").strip()
+        text = str(value or "").strip()
+        if not header or not text or any(char in header for char in "\r\n:"):
+            continue
+        # Başlık satırı bölünmesini engelle; değer tek satırda kalmalı.
+        text = text.replace("\r", " ").replace("\n", " ")
+        clean.append((header, text))
+    if not clean:
+        yield []
+        return
+
+    directory = tempfile.mkdtemp(prefix="abrek-ytdlp-headers-")
+    try:
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+        path = os.path.join(directory, "headers.conf")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(path, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            for header, value in clean:
+                handle.write(
+                    "--add-header " + shlex.quote(f"{header}:{value}") + "\n"
+                )
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        yield ["--config-locations", path]
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
 def ssl_verify_args(config) -> list[str]:
     """SSL doğrulama kapalıysa yt-dlp'ye güvenli olmayan bayrağı ekler.
 
@@ -105,11 +156,47 @@ def ssl_verify_args(config) -> list[str]:
     return [] if verify else ["--no-check-certificates"]
 
 
-def youtube_extra_args(url: str) -> list[str]:
-    """YouTube için JS challenge çözücü bileşenlerini etkinleştirir."""
-    if is_youtube_url(url):
-        return ["--remote-components", "ejs:github"]
-    return []
+def _config_value(config: Any, key: str, default: Any = None) -> Any:
+    if config is None:
+        return default
+    try:
+        if hasattr(config, "get"):
+            return config.get(key, default)
+        return getattr(config, key, default)
+    except Exception:
+        return default
+
+
+def _config_bool(config: Any, key: str, default: bool) -> bool:
+    value = _config_value(config, key, default)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on", "evet", "açık", "acik"}
+    return bool(value)
+
+
+def youtube_extra_args(
+    url: str,
+    config: Any = None,
+    *,
+    allow_remote_components: bool | None = None,
+    ssl_verify: bool | None = None,
+) -> list[str]:
+    """YouTube için uzak JS çözücü bileşenlerini yalnızca açıkça izinliyse ekler.
+
+    Varsayılan kapalıdır; kullanıcı ayarlardan izin vermedikçe veya SSL
+    doğrulaması kapalıyken yt-dlp uzaktan bileşen indirmez.
+    """
+    if not is_youtube_url(url):
+        return []
+    if allow_remote_components is None:
+        allow_remote_components = _config_bool(
+            config, "allow_remote_components", False
+        )
+    if ssl_verify is None:
+        ssl_verify = _config_bool(config, "ssl_verify", True)
+    if not allow_remote_components or not ssl_verify:
+        return []
+    return ["--remote-components", "ejs:github"]
 
 
 def ytdlp_version() -> str:
@@ -174,15 +261,25 @@ def extract_playlist_info(
     cookies_file: str = "",
     proxy: str = "",
     ssl_verify: bool = True,
+    allow_remote_components: bool = False,
+    allow_local_network: bool = False,
 ) -> dict | None:
     """Verilen URL'nin oynatma listesi olup olmadığını ve içindeki videoları döner."""
+    try:
+        validate_url(url, allow_private=allow_local_network, resolve=True)
+    except BlockedUrlError:
+        return None
     cmd = ytdlp_base_command() + [
         "--flat-playlist",
         "--dump-single-json",
         "--no-warnings",
         "--socket-timeout", "20",
     ]
-    cmd += youtube_extra_args(url)
+    cmd += youtube_extra_args(
+        url,
+        allow_remote_components=allow_remote_components,
+        ssl_verify=ssl_verify,
+    )
     if not ssl_verify:
         cmd += ["--no-check-certificates"]
     cookie_path = cookies_file_path(cookies_file)
@@ -190,21 +287,25 @@ def extract_playlist_info(
         cmd += ["--cookies", cookie_path]
     elif cookies_browser in {"brave", "firefox", "chrome", "chromium"}:
         cmd += ["--cookies-from-browser", cookies_browser]
-    proxy_value = normalize_proxy(proxy)
-    if proxy_value:
-        cmd += ["--proxy", proxy_value]
     cmd += ["--user-agent", USER_AGENT]
-    if referer:
-        cmd += ["--add-header", f"Referer:{referer}"]
-    cmd.append(url)
     try:
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-        )
+        with secure_header_config(
+            {"Referer": referer} if referer else None
+        ) as header_args:
+            with GuardProxy(
+                allow_private=allow_local_network,
+                upstream_proxy=proxy,
+                ssl_verify=ssl_verify,
+            ) as guard:
+                cmd += header_args
+                cmd += ["--proxy", guard.url, url]
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    env=safe_subprocess_env(),
+                )
         if res.returncode != 0:
             return None
         data = json.loads((res.stdout or "").strip())
@@ -272,6 +373,7 @@ class YtDlpDownloader:
         self.part_dir = PARTS_DIR / task.id
         self.final_file = self.part_dir / "final_path.txt"
         self._start_time = time.time()
+        self._guard_proxy: GuardProxy | None = None
 
     # ------------------------------------------------------------------ events
     def pause(self) -> None:
@@ -319,15 +421,56 @@ class YtDlpDownloader:
             return ["--cookies-from-browser", browser]
         return []
 
+    def _allow_private(self) -> bool:
+        return _config_bool(self.config, "allow_local_network", False)
+
+    def _ssl_verify(self) -> bool:
+        return _config_bool(self.config, "ssl_verify", True)
+
+    @contextmanager
+    def _guard_session(self):
+        proxy = GuardProxy(
+            allow_private=self._allow_private(),
+            upstream_proxy=str(self.config.get("proxy", "") or ""),
+            ssl_verify=self._ssl_verify(),
+            enable_mitm=False,
+        )
+        proxy.start()
+        previous = self._guard_proxy
+        self._guard_proxy = proxy
+        try:
+            yield proxy
+        finally:
+            self._guard_proxy = previous
+            proxy.close()
+
+    def _validate_target(self) -> None:
+        try:
+            validate_url(
+                str(self.task.url or ""),
+                allow_private=self._allow_private(),
+                resolve=True,
+            )
+        except BlockedUrlError as exc:
+            raise DownloadError(str(exc), code="blocked_url") from exc
+
     def _proxy_args(self) -> list[str]:
-        proxy = normalize_proxy(self.config.get("proxy", ""))
-        return ["--proxy", proxy] if proxy else []
+        proxy = self._guard_proxy
+        if proxy is None:
+            return []
+        return ["--proxy", proxy.url]
+
+    @contextmanager
+    def _header_config(self):
+        """Referer gibi hassas başlıkları argv yerine 0600 config ile geçirir."""
+        referer = str(getattr(self.task, "referer", "") or "").strip()
+        with secure_header_config(
+            {"Referer": referer} if referer else None
+        ) as args:
+            yield args
 
     def _header_args(self) -> list[str]:
         args: list[str] = ["--user-agent", USER_AGENT]
-        referer = (self.task.referer or "").strip().replace("\n", "").replace("\r", "")
-        if referer:
-            args += ["--add-header", f"Referer:{referer}"]
         kind = str(getattr(self.task, "kind", "") or "").strip().lower()
         if kind in {"hls", "dash", "direct"} or is_manifest_url(
             str(getattr(self.task, "url", "") or "")
@@ -347,6 +490,7 @@ class YtDlpDownloader:
     def analyze(self) -> dict:
         self.status_cb("analyzing", t("task.detail.analyzing"))
         self._check_stop()
+        self._validate_target()
         cmd = ytdlp_base_command() + [
             "--no-playlist",
             "--no-warnings",
@@ -356,21 +500,22 @@ class YtDlpDownloader:
             "--retries",
             "3",
         ]
-        cmd += youtube_extra_args(self.task.url)
+        cmd += youtube_extra_args(self.task.url, self.config)
         cmd += ssl_verify_args(self.config)
         cmd += self._cookies_args()
-        cmd += self._proxy_args()
         cmd += self._header_args()
-        cmd.append(self.task.url)
-        self.log_cb(t("ytdlp.analyze_log", command=" ".join(cmd)))
         try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=150,
-                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-            )
+            with self._header_config() as header_args, self._guard_session() as guard:
+                cmd += header_args
+                cmd += ["--proxy", guard.url, self.task.url]
+                self.log_cb(t("ytdlp.analyze_log", command=" ".join(cmd)))
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=150,
+                    env=safe_subprocess_env(),
+                )
         except subprocess.TimeoutExpired as exc:
             raise TransientDownloadError(
                 t("ytdlp.analyze_timeout"),
@@ -378,6 +523,8 @@ class YtDlpDownloader:
             ) from exc
         except OSError as exc:
             raise error_from_os(exc, t("ytdlp.exec_failed")) from exc
+        except GuardProxyError as exc:
+            raise DownloadError(str(exc)) from exc
 
         self._check_stop()
         if result.returncode != 0:
@@ -462,7 +609,9 @@ class YtDlpDownloader:
         return metadata
 
     # ---------------------------------------------------------------- download
-    def _build_download_command(self) -> list[str]:
+    def _build_download_command(
+        self, header_args: list[str] | None = None
+    ) -> list[str]:
         output_dir = Path(self.config.download_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         self.part_dir.mkdir(parents=True, exist_ok=True)
@@ -566,12 +715,14 @@ class YtDlpDownloader:
         limit = int(self.config.get("speed_limit_kbps", 0) or 0)
         if limit > 0:
             cmd += ["--limit-rate", f"{limit}K"]
-        cmd += youtube_extra_args(self.task.url)
+        cmd += youtube_extra_args(self.task.url, self.config)
         cmd += ytdlp_ffmpeg_args()
         cmd += ssl_verify_args(self.config)
         cmd += self._cookies_args()
         cmd += self._proxy_args()
         cmd += self._header_args()
+        if header_args:
+            cmd += header_args
         cmd.append(self.task.url)
         return cmd
 
@@ -679,54 +830,59 @@ class YtDlpDownloader:
 
     def download(self) -> str:
         self.status_cb("downloading", t("task.status.downloading"))
-        cmd = self._build_download_command()
-        self.log_cb(t("ytdlp.download_log", command=" ".join(cmd)))
+        self._validate_target()
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                start_new_session=True,
-                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-            )
-        except OSError as exc:
-            raise error_from_os(exc, t("ytdlp.start_failed")) from exc
+            with self._header_config() as header_args, self._guard_session():
+                cmd = self._build_download_command(header_args)
+                self.log_cb(t("ytdlp.download_log", command=" ".join(cmd)))
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                        start_new_session=True,
+                        env=safe_subprocess_env(),
+                    )
+                except OSError as exc:
+                    raise error_from_os(exc, t("ytdlp.start_failed")) from exc
 
-        with self._proc_lock:
-            self._proc = proc
-        try:
-            if proc.stdout is not None:
-                for line in proc.stdout:
-                    self._handle_line(line)
-                    if self.cancel_event.is_set() or self.pause_event.is_set():
-                        self._terminate()
-            returncode = proc.wait()
-        finally:
-            with self._proc_lock:
-                self._proc = None
+                with self._proc_lock:
+                    self._proc = proc
+                try:
+                    if proc.stdout is not None:
+                        for line in proc.stdout:
+                            self._handle_line(line)
+                            if self.cancel_event.is_set() or self.pause_event.is_set():
+                                self._terminate()
+                    returncode = proc.wait()
+                finally:
+                    with self._proc_lock:
+                        self._proc = None
 
-        if self.cancel_event.is_set():
-            raise DownloadCanceled()
-        if self.pause_event.is_set():
-            raise DownloadPaused()
-        if returncode != 0:
-            message = clean_error("\n".join(self._tail[-25:]))
-            raise error_from_message(
-                self._with_youtube_hint(
-                    message
-                    or t("ytdlp.exit_code", returncode=returncode)
-                )
-            )
-        final_path = self._read_final_path()
-        if not final_path:
-            raise DownloadError(
-                t("ytdlp.final_path_missing"),
-                code="final_path_missing",
-            )
-        self.status_cb("completed", t("task.status.completed"))
-        return final_path
+                if self.cancel_event.is_set():
+                    raise DownloadCanceled()
+                if self.pause_event.is_set():
+                    raise DownloadPaused()
+                if returncode != 0:
+                    message = clean_error("\n".join(self._tail[-25:]))
+                    raise error_from_message(
+                        self._with_youtube_hint(
+                            message
+                            or t("ytdlp.exit_code", returncode=returncode)
+                        )
+                    )
+                final_path = self._read_final_path()
+                if not final_path:
+                    raise DownloadError(
+                        t("ytdlp.final_path_missing"),
+                        code="final_path_missing",
+                    )
+                self.status_cb("completed", t("task.status.completed"))
+                return final_path
+        except GuardProxyError as exc:
+            raise DownloadError(str(exc)) from exc
 
     def run(self) -> str:
         self.analyze()

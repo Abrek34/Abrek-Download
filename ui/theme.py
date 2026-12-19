@@ -87,13 +87,43 @@ def _selected_theme() -> str:
             value = str(data.get("theme", "") or "").strip().lower()
             if value in {"dark", "light"}:
                 return value
-    except Exception:
+    except (OSError, ValueError, UnicodeError):
         pass
     return "dark"
 
 
 _palette = LIGHT if _selected_theme() == "light" else DARK
-globals().update(_palette)
+
+BG = _palette["BG"]
+BG_SOFT = _palette["BG_SOFT"]
+SIDEBAR = _palette["SIDEBAR"]
+SIDEBAR_ACTIVE = _palette["SIDEBAR_ACTIVE"]
+SIDEBAR_HOVER = _palette["SIDEBAR_HOVER"]
+SIDEBAR_MUTED = _palette["SIDEBAR_MUTED"]
+MENU_BG = _palette["MENU_BG"]
+MENU_FG = _palette["MENU_FG"]
+MENU_ACTIVE_BG = _palette["MENU_ACTIVE_BG"]
+CARD = _palette["CARD"]
+CARD_ALT = _palette["CARD_ALT"]
+CARD_HOVER = _palette["CARD_HOVER"]
+BORDER = _palette["BORDER"]
+BORDER_LIGHT = _palette["BORDER_LIGHT"]
+TEXT = _palette["TEXT"]
+TEXT_DIM = _palette["TEXT_DIM"]
+MUTED = _palette["MUTED"]
+ACCENT = _palette["ACCENT"]
+ACCENT_HOVER = _palette["ACCENT_HOVER"]
+ACCENT_SOFT = _palette["ACCENT_SOFT"]
+GREEN = _palette["GREEN"]
+GREEN_SOFT = _palette["GREEN_SOFT"]
+YELLOW = _palette["YELLOW"]
+YELLOW_SOFT = _palette["YELLOW_SOFT"]
+RED = _palette["RED"]
+RED_SOFT = _palette["RED_SOFT"]
+BLUE = _palette["BLUE"]
+BLUE_SOFT = _palette["BLUE_SOFT"]
+PURPLE = _palette["PURPLE"]
+PURPLE_SOFT = _palette["PURPLE_SOFT"]
 
 FONT = "Fira Sans"
 MONO = "DejaVu Sans Mono"

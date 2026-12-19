@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import io
 import json
+import logging
 import mimetypes
 import os
 import re
 import shutil
+import stat
 import tempfile
+import threading
 import time
 import unicodedata
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 from .errors import is_transient
@@ -461,10 +466,30 @@ _SENSITIVE_PARAMS = {
     "x-amz-security-token", "x-goog-signature", "x-goog-credential",
 }
 _SENSITIVE_PARAM_SUFFIXES = ("_token", "_key", "_sig", "_signature", "_secret", "_password")
+_SENSITIVE_HEADER_NAMES = (
+    r"(?:proxy-)?(?:authorization|authenticate)"
+    r"|cookie|set-cookie|x-abrek-token|x-api-key"
+)
 _SENSITIVE_HEADER_RE = re.compile(
-    r"(?im)^(\s*(?:proxy-)?(?:authorization|cookie|x-abrek-token|x-api-key)\s*[:=]\s*).+$"
+    r"(?i)(?<![A-Za-z0-9_?&=/.-])"
+    r"([\"']?(?:" + _SENSITIVE_HEADER_NAMES + r")[\"']?\s*[:=]\s*)"
+    r"[^\r\n]+"
 )
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>'\"\])]+")
+_SENSITIVE_PATH_MARKERS = {
+    "token", "tokens", "key", "keys", "auth", "authorization", "authorize",
+    "sig", "signature", "secret", "secrets", "password", "passwd", "pwd",
+    "session", "sessionid", "sid", "cookie", "credential", "credentials",
+    "api_key", "apikey", "access_token", "refresh_token", "id_token",
+    "hdnts", "hdnea", "jwt", "m3u",
+}
+_PATH_KV_RE = re.compile(
+    r"(?i)((?:^|[&;])(?:token|tokens|key|keys|auth|authorization|sig|signature|"
+    r"secret|secrets|password|passwd|pwd|session|sessionid|sid|cookie|hdnts|"
+    r"hdnea|policy|credential|credentials|access_token|refresh_token|id_token|"
+    r"api_key|apikey)=)([^/;&?#]+)"
+)
+_OPAQUE_PATH_RE = re.compile(r"^[A-Za-z0-9_~+\-]+$")
 
 
 def _is_sensitive_param(name: str) -> bool:
@@ -472,11 +497,48 @@ def _is_sensitive_param(name: str) -> bool:
     return key in _SENSITIVE_PARAMS or key.endswith(_SENSITIVE_PARAM_SUFFIXES)
 
 
-def redact_url(url: str, max_length: int = 0) -> str:
-    """URL içindeki kullanıcı bilgisi ve hassas sorgu parametrelerini maskeler.
+def _redact_path_tokens(path: str) -> str:
+    if not path:
+        return path
+    segments = str(path).split("/")
+    output: list[str] = []
+    redact_next = False
+    for segment in segments:
+        if not segment:
+            output.append(segment)
+            continue
+        decoded = unquote(segment)
+        lowered = decoded.strip().lower()
+        if redact_next:
+            output.append("***")
+            redact_next = False
+            continue
+        if lowered in _SENSITIVE_PATH_MARKERS:
+            output.append(segment)
+            redact_next = True
+            continue
+        cleaned = _PATH_KV_RE.sub(lambda match: match.group(1) + "***", segment)
+        if cleaned != segment:
+            output.append(cleaned)
+            continue
+        # Uzun, rastgele görünümlü yol belirteçlerini (ör. /m3u/<id> veya
+        # imzalı segment adları) maskele; normal dosya adlarını koru.
+        if "." not in decoded and _OPAQUE_PATH_RE.fullmatch(decoded):
+            has_letter = any(ch.isalpha() for ch in decoded)
+            has_digit = any(ch.isdigit() for ch in decoded)
+            if (len(decoded) >= 24 and has_letter and has_digit) or len(decoded) >= 32:
+                output.append("***")
+                continue
+        output.append(segment)
+    return "/".join(output)
 
-    İmzalı CDN bağlantıları (token, sig, expires, hdnts...), oturum çerezleri
-    ve proxy kimlik bilgileri günlüklere düz metin olarak yazılmamalıdır.
+
+def redact_url(url: str, max_length: int = 0) -> str:
+    """URL içindeki kullanıcı bilgisi, yol belirteçleri ve hassas parametreleri maskeler.
+
+    İmzalı CDN bağlantıları (token, sig, expires, hdnts...), oturum çerezleri,
+    proxy kimlik bilgileri ve yol içindeki belirteçler günlüklere düz metin
+    olarak yazılmamalıdır.
     """
     text = str(url or "").strip()
     try:
@@ -493,14 +555,17 @@ def redact_url(url: str, max_length: int = 0) -> str:
                 port = ""
             netloc = f"***@{host}{port}" if netloc else netloc
             parts = parts._replace(netloc=netloc)
+        path = _redact_path_tokens(parts.path)
         pairs = parse_qsl(parts.query, keep_blank_values=True)
         if pairs and any(_is_sensitive_param(key) for key, _value in pairs):
             redacted = [
                 (key, "***" if _is_sensitive_param(key) else value)
                 for key, value in pairs
             ]
-            parts = parts._replace(query=urlencode(redacted, doseq=True, safe="*"))
-        result = urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+            query = urlencode(redacted, doseq=True, safe="*")
+        else:
+            query = parts.query
+        result = urlunsplit((parts.scheme, netloc, path, query, ""))
     except ValueError:
         result = text
     if max_length and len(result) > max_length:
@@ -509,9 +574,11 @@ def redact_url(url: str, max_length: int = 0) -> str:
 
 
 def redact_text(text: str, max_length: int = 0) -> str:
-    """Serbest metin içindeki URL'leri ve hassas başlık satırlarını maskeler."""
+    """Serbest metin içindeki URL'leri ve hassas başlıkları maskeler."""
     value = str(text or "")
     value = _URL_IN_TEXT_RE.sub(lambda match: redact_url(match.group(0)), value)
+    # Satır başındaki ve satır içindeki (ör. başlık sözlüğü/istisna metni)
+    # hassas başlık değerlerini maskele.
     value = _SENSITIVE_HEADER_RE.sub(lambda match: match.group(1) + "***", value)
     if max_length and len(value) > max_length:
         value = value[:max_length]
@@ -769,17 +836,232 @@ def requests_proxies(proxy: str | None) -> dict[str, str]:
     return {"http": value, "https": value}
 
 
-def cookies_file_path(value: str | None) -> str:
-    """Geçerli bir Netscape ``cookies.txt`` yolu döner; yoksa boş dize.
+MAX_COOKIE_FILE_BYTES = 8 * 1024 * 1024
+_cookie_warning_lock = threading.Lock()
+_warned_cookie_files: set[tuple[int, int]] = set()
+_cookie_log = logging.getLogger("videoavci.utils")
 
-    Dosya yoksa sessizce yok sayılır; böylece ayarlarda kalmış eski bir yol
-    indirmeleri bozmaz.
+
+def _warn_public_cookie_file(info: os.stat_result) -> None:
+    """Dünya tarafından okunabilir çerez dosyası için yol değeri sızdırmayan uyarı."""
+    try:
+        if not info.st_mode & 0o004:
+            return
+        key = (int(info.st_dev), int(info.st_ino))
+    except (AttributeError, OSError, ValueError):
+        return
+    with _cookie_warning_lock:
+        if key in _warned_cookie_files:
+            return
+        _warned_cookie_files.add(key)
+    try:
+        mode = stat.S_IMODE(info.st_mode)
+        _cookie_log.warning(
+            "Çerez dosyası diğer kullanıcılar tarafından okunabilir "
+            "(izin: 0%o); chmod 600 önerilir.",
+            mode,
+        )
+    except Exception:
+        pass
+
+
+def _cookie_file_stat_ok(info: os.stat_result) -> bool:
+    """Çerez dosyasının güvenli ve makul boyutta olduğunu doğrular."""
+    try:
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        if info.st_size <= 0 or info.st_size > MAX_COOKIE_FILE_BYTES:
+            return False
+        # Grup/diğer kullanıcılar tarafından yazılabilir dosyaya güvenilmez.
+        if info.st_mode & 0o022:
+            return False
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            if info.st_uid != os.geteuid():
+                return False
+    except (AttributeError, OSError):
+        return False
+    return True
+
+
+def cookies_file_path(value: str | None) -> str:
+    """Geçerli ve güvenli bir Netscape ``cookies.txt`` yolu döner; yoksa boş dize.
+
+    Dosya yoksa, sembolik bağlantıysa, düzenli dosya değilse, çok büyükse,
+    sahibi/izinleri güvenli değilse veya okunamıyorsa sessizce yok sayılır;
+    böylece ayarlarda kalmış eski bir yol indirmeleri bozmaz.
     """
     text = str(value or "").strip()
     if not text:
         return ""
     try:
         path = Path(text).expanduser()
-    except (OSError, RuntimeError):
+        info = os.lstat(path)
+    except (OSError, RuntimeError, ValueError):
         return ""
-    return str(path) if path.is_file() else ""
+    if not _cookie_file_stat_ok(info):
+        return ""
+    if not os.access(path, os.R_OK):
+        return ""
+    _warn_public_cookie_file(info)
+    return str(path)
+
+
+def read_cookie_file(path: str | os.PathLike[str]) -> bytes:
+    """Çerez dosyasını TOCTOU ve sembolik bağlantıya karşı doğrulayarak okur."""
+    if not path:
+        return b""
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return b""
+    try:
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            return b""
+        if not _cookie_file_stat_ok(info):
+            return b""
+        _warn_public_cookie_file(info)
+        chunks: list[bytes] = []
+        total = 0
+        limit = MAX_COOKIE_FILE_BYTES
+        while True:
+            try:
+                chunk = os.read(fd, 64 * 1024)
+            except OSError:
+                return b""
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                return b""
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def safe_cookie_policy():
+    """Host-only çerezlerin alt alan adlarına sızmasını engelleyen politika."""
+    from http.cookiejar import DefaultCookiePolicy
+
+    return DefaultCookiePolicy(
+        strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain,
+    )
+
+
+def load_cookie_jar(path: str | os.PathLike[str] | None):
+    """Netscape çerez dosyasını güvenli ve sıkı politikayla yükler.
+
+    Bozuk, boş veya güvensiz dosyalarda sessizce ``None`` döner. Host-only
+    çerezlerin (``domain_specified=False``) alt alan adlarına gönderilmesini
+    engellemek için politika açıkça ``DomainStrictNonDomain`` olarak ayarlanır.
+    """
+    if not path:
+        return None
+    data = read_cookie_file(path)
+    if not data:
+        return None
+    from http.cookiejar import MozillaCookieJar
+
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            text = data.decode("latin-1")
+        except UnicodeDecodeError:
+            return None
+    jar = MozillaCookieJar(policy=safe_cookie_policy())
+    try:
+        import warnings
+
+        with warnings.catch_warnings():
+            # Bozuk kullanıcı dosyalarında cookiejar uyarı spam'ini önle.
+            warnings.simplefilter("ignore")
+            # ``load()`` dosyayı yeniden açıp TOCTOU'ya yol açacağı için güvenli
+            # okunan içerik doğrudan ayrıştırıcıya verilir.
+            jar._really_load(io.StringIO(text), str(path), True, True)
+    except (OSError, ValueError, KeyError, IndexError, UnicodeError):
+        return None
+    return jar
+
+
+_STRICT_SESSION_CLASS = None
+
+
+def _strict_session_class():
+    """``requests.Session`` tabanlı sıkı çerez başlığı oturum sınıfı."""
+    global _STRICT_SESSION_CLASS
+    if _STRICT_SESSION_CLASS is not None:
+        return _STRICT_SESSION_CLASS
+    import requests
+    from requests.cookies import get_cookie_header
+
+    class StrictCookieSession(requests.Session):
+        """Her istekte ve yönlendirmede çerez başlığını sıkı politikayla kurar.
+
+        ``requests.Session.prepare_request`` oturum çerezlerini geçici bir
+        ``RequestsCookieJar`` içine kopyalarken politikayı kaybediyor; bu da
+        host-only çerezlerin alt alan adlarına sızmasına neden oluyor.
+        """
+
+        def _rebuild_strict_cookie_header(self, prepared) -> None:
+            try:
+                prepared.headers.pop("Cookie", None)
+                header = get_cookie_header(self.cookies, prepared)
+            except Exception:
+                return
+            if header:
+                prepared.headers["Cookie"] = header
+
+        def prepare_request(self, request):  # type: ignore[override]
+            prepared = super().prepare_request(request)
+            self._rebuild_strict_cookie_header(prepared)
+            return prepared
+
+        def rebuild_proxies(self, prepared_request, proxies):  # type: ignore[override]
+            result = super().rebuild_proxies(prepared_request, proxies)
+            # ``resolve_redirects`` her yönlendirmede Cookie başlığını silip
+            # yeniden üretir; ardından bu kanca çağrılır.
+            self._rebuild_strict_cookie_header(prepared_request)
+            return result
+
+    _STRICT_SESSION_CLASS = StrictCookieSession
+    return _STRICT_SESSION_CLASS
+
+
+def new_http_session(
+    *,
+    verify: bool = True,
+    proxies: dict[str, str] | None = None,
+    cookie_path: str | None = None,
+    user_agent: str | None = USER_AGENT,
+) -> Any:
+    """Proxy, SSL ve sıkı çerez politikası uygulanmış HTTP oturumu oluşturur.
+
+    ``requests`` yalnızca burada tembel olarak içe aktarılır; böylece yardımcı
+    modül üçüncü taraf paketler olmadan da içe aktarılabilir.
+    """
+    import requests
+    from requests.cookies import RequestsCookieJar
+
+    session = _strict_session_class()()
+    session.cookies = RequestsCookieJar(policy=safe_cookie_policy())
+    session.verify = bool(verify)
+    if user_agent:
+        session.headers.update({"User-Agent": str(user_agent)})
+    if proxies:
+        session.proxies.update(proxies)
+    if cookie_path:
+        jar = load_cookie_jar(cookie_path)
+        if jar is not None:
+            for cookie in jar:
+                session.cookies.set_cookie(cookie)
+    # requests türünü çağıranlara sezdirmeden döndür (isinstance kontrolleri
+    # için gerçek sınıf kullanılır).
+    assert issubclass(type(session), requests.Session)
+    return session

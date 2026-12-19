@@ -131,8 +131,75 @@ function normalizeUrl(url) {
   }
 }
 
+function isPrivateIPv4(host) {
+  const parts = String(host || '').split('.');
+  if (parts.length !== 4 || !parts.every((part) => /^\d{1,3}$/.test(part))) return true;
+  const octets = parts.map(Number);
+  if (octets.some((octet) => octet < 0 || octet > 255)) return true;
+  const [a, b, c] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a === 233 && b === 252 && c === 0) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isPrivateHostname(hostname) {
+  let host = String(hostname || '').trim().toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  while (host.endsWith('.')) host = host.slice(0, -1);
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host === 'metadata' ||
+    host === 'ip6-localhost' ||
+    host === 'ip6-loopback' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.localdomain') ||
+    host.endsWith('.internal')
+  ) return true;
+  if (host.includes(':')) {
+    if (host === '::' || host === '::1') return true;
+    const tail = host.slice(host.lastIndexOf(':') + 1);
+    if (tail.includes('.')) return isPrivateIPv4(tail);
+    const first = parseInt(host.split(':')[0] || '0', 16);
+    if (Number.isNaN(first) || first === 0) return true;
+    if ((first & 0xfe00) === 0xfc00) return true;
+    if ((first & 0xffc0) === 0xfe80) return true;
+    if ((first & 0xffc0) === 0xfec0) return true;
+    if ((first & 0xff00) === 0xff00) return true;
+    if (first === 0x2001 && host.startsWith('2001:db8:')) return true;
+    return false;
+  }
+  const parts = host.split('.');
+  if (parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part))) {
+    return isPrivateIPv4(host);
+  }
+  if (/^[0-9]+$/.test(host)) return true;
+  return false;
+}
+
+function isSafeHttpUrl(url) {
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return !isPrivateHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function shouldIgnore(url) {
-  if (!/^https?:/i.test(url)) return true;
+  if (!isSafeHttpUrl(url)) return true;
   if (url.includes('127.0.0.1:8765') || url.includes('localhost:8765')) return true;
   if (SKIP_EXT.test(url)) return true;
   if (SEGMENT_HINT.test(url)) return true;
@@ -167,6 +234,7 @@ function isVideoPageUrl(url) {
 }
 
 async function checkAndAddVideoPage(tabId, pageUrl, pageTitle, hasVideo = false) {
+  if (!isSafeHttpUrl(pageUrl)) return;
   if (await isCapturePaused()) return;
   if (!isVideoPageUrl(pageUrl) && !hasVideo) return;
   await withLock(`tab:${tabId}`, async () => {
@@ -362,13 +430,16 @@ async function removePending(url) {
 }
 
 async function retryPending() {
-  // Kullanıcı yakalamayı duraklattıysa bekleyenler gönderilmesin; sıra
-  // korunur ve yakalama yeniden açıldığında sonraki alarmda denenir.
+  // Kullanıcı yakalamayı duraklattıysa veya otomatik gönderimi kapattıysa
+  // bekleyenler gönderilmesin; sıra korunur ve yeniden açıldığında denenir.
   if (await isCapturePaused()) return;
+  const settings = await readSettings();
+  if (settings.autoSend === false) return;
   const pending = await readPending();
   if (!pending.length) return;
   const remaining = [];
   for (const entry of pending) {
+    if (!entry || !isSafeHttpUrl(entry.url)) continue;
     try {
       await postCapture(entry, Number(entry.tabId));
       await markSent(Number(entry.tabId), entry.url);

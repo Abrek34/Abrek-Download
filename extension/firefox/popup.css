@@ -381,3 +381,26 @@ footer {
 
 .toast.show { opacity: 1; transform: translateY(0); }
 .toast.error { background: #351c22; border-color: #65303a; color: #ffc2c9; }
+
+.token-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.token-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: #0f131c;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 11.5px;
+  outline: none;
+}
+
+.token-row input:focus { border-color: var(--accent); }
+.token-toggle { flex: 0 0 auto; white-space: nowrap; }

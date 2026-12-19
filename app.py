@@ -129,6 +129,7 @@ from core.utils import (
     is_http_url,
     open_in_file_manager,
     open_path,
+    redact_text,
 )
 from ui import theme
 from ui.captures import CapturesPage
@@ -176,14 +177,43 @@ NAV_ITEMS = [
 ]
 
 
+class RedactingFormatter(logging.Formatter):
+    """Günlük kayıtlarındaki URL belirteçlerini ve hassas başlıkları maskeler."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_text(super().format(record))
+
+
+class SecureRotatingFileHandler(RotatingFileHandler):
+    """Günlük dosyasını yalnızca sahibinin okuyabileceği 0600 izniyle açar."""
+
+    def _open(self):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        descriptor = os.open(self.baseFilename, flags, 0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+        except OSError:
+            pass
+        return os.fdopen(
+            descriptor,
+            self.mode,
+            encoding=self.encoding,
+            errors=self.errors,
+        )
+
+
 def setup_logging() -> None:
     ensure_dirs()
+    try:
+        os.chmod(LOG_DIR, 0o700)
+    except OSError:
+        pass
     root_logger = logging.getLogger()
     if getattr(root_logger, "_videoavci_configured", False):
         return
     root_logger.setLevel(logging.INFO)
-    formatter = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
-    file_handler = RotatingFileHandler(
+    formatter = RedactingFormatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+    file_handler = SecureRotatingFileHandler(
         LOG_DIR / "app.log",
         maxBytes=2_000_000,
         backupCount=3,
@@ -1343,6 +1373,10 @@ def main() -> int:
         return 1
 
     config = Config()
+    try:
+        config.ensure_api_token()
+    except Exception:
+        log.exception("Erişim anahtarı doğrulanamadı")
     manager = DownloadManager(config)
     server: ApiServer | None = None
     server_error = ""

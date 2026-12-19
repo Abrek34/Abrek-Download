@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
+import http.client
 import json
 import os
 import random
@@ -9,11 +13,11 @@ import re
 import shutil
 import threading
 import time
-from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 from typing import Callable
 
 import requests
+from urllib3 import exceptions as urllib3_exceptions
 
 from .config import PARTS_DIR
 from .errors import (
@@ -27,6 +31,7 @@ from .errors import (
     error_from_http,
     error_from_os,
     error_from_request,
+    error_from_urllib3,
 )
 from .i18n import t
 from .netguard import BlockedUrlError, open_safe, validate_url
@@ -38,6 +43,7 @@ from .utils import (
     human_size,
     is_transient_error,
     load_json,
+    new_http_session,
     parse_retry_after,
     redact_url,
     requests_proxies,
@@ -95,6 +101,17 @@ def _response_status(response) -> int:
 
 def _response_url(response, fallback: str) -> str:
     return str(getattr(response, "url", "") or fallback)
+
+
+def _parse_content_range(value: str) -> tuple[int, int, int | None] | None:
+    match = re.fullmatch(r"\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*", str(value or ""), re.I)
+    if not match:
+        return None
+    start, end = int(match.group(1)), int(match.group(2))
+    total = None if match.group(3) == "*" else int(match.group(3))
+    if end < start or (total is not None and end >= total):
+        return None
+    return start, end, total
 
 
 class RateLimiter:
@@ -261,6 +278,7 @@ class DirectDownloader:
         self.filename = ""
         self.etag = ""
         self.last_modified = ""
+        self.content_md5 = ""
         self.segments: list[dict] = []
 
         self._lock = threading.Lock()
@@ -274,27 +292,20 @@ class DirectDownloader:
         self.limiter = RateLimiter(int(config.get("speed_limit_kbps", 0) or 0))
 
     def _new_session(self) -> requests.Session:
-        """Yapılandırılmış proxy ve çerezleri uygulanmış yeni bir HTTP oturumu döner."""
-        session = requests.Session()
-        session.headers.update({"User-Agent": USER_AGENT})
-        # SSL doğrulama varsayılan açık; kullanıcı güvendiği bir kaynak için
-        # ayarlardan kapatırsa self-signed sertifikalar kabul edilir.
+        """Yapılandırılmış proxy, SSL ve sıkı çerezlerle yeni HTTP oturumu döner."""
         try:
-            session.verify = bool(self.config.get("ssl_verify", True))
+            verify = bool(self.config.get("ssl_verify", True))
         except Exception:
-            session.verify = True
+            verify = True
         proxies = requests_proxies(self.config.get("proxy", ""))
-        if proxies:
-            session.proxies.update(proxies)
         cookie_path = cookies_file_path(self.config.get("cookies_file", ""))
-        if cookie_path:
-            try:
-                jar = MozillaCookieJar(cookie_path)
-                jar.load(ignore_expires=True, ignore_discard=True)
-                session.cookies.update(jar)
-            except Exception:
-                # Bozuk/okunamayan çerez dosyası sessizce yok sayılır.
-                pass
+        session = new_http_session(
+            verify=verify,
+            proxies=proxies,
+            cookie_path=cookie_path,
+            user_agent=USER_AGENT,
+        )
+        session.headers.update({"User-Agent": USER_AGENT})
         return session
 
     # -------------------------------------------------------- güvenlik / limit
@@ -465,12 +476,65 @@ class DirectDownloader:
                 code=exc.code,
                 retry_after=getattr(exc, "retry_after", 0.0),
             )
-        if isinstance(exc, OSError):
-            return error_from_os(exc, prefix)
         if isinstance(exc, requests.RequestException):
             return error_from_request(exc, prefix)
+        if isinstance(exc, OSError):
+            return error_from_os(exc, prefix)
+        if isinstance(exc, (urllib3_exceptions.HTTPError, http.client.HTTPException)):
+            return error_from_urllib3(exc, prefix)
         message = f"{prefix}: {exc}" if prefix else str(exc)
         return DownloadError(message)
+
+    @staticmethod
+    def _stream_read_error(exc: BaseException) -> DownloadError | None:
+        """Akış okumasında çıkan taşıma katmanı hatasını tipli hataya çevirir."""
+        if isinstance(exc, DownloadError):
+            return exc
+        if isinstance(exc, requests.RequestException):
+            return error_from_request(exc)
+        if isinstance(exc, (urllib3_exceptions.HTTPError, http.client.HTTPException)):
+            return error_from_urllib3(exc)
+        return None
+
+    @staticmethod
+    def _header_int(value) -> int | None:
+        text = str(value or "").strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except (TypeError, ValueError):
+            return None
+
+    def _validate_partial_headers(
+        self,
+        response_headers,
+        expected_bytes: int,
+    ) -> None:
+        """206 yanıtının Content-Length/ETag değerlerini istekle karşılaştırır."""
+        content_length = self._header_int(response_headers.get("Content-Length"))
+        if content_length is not None and content_length != int(expected_bytes):
+            raise PermanentDownloadError(
+                t("direct.part.range_invalid"),
+                code="invalid_content_length",
+            )
+        response_etag = str(response_headers.get("ETag") or "").strip()
+        if self.etag and response_etag and response_etag != self.etag:
+            raise TransientDownloadError(
+                t("direct.part.incomplete_response"),
+                code="content_changed",
+            )
+
+    def _validate_full_headers(self, response_headers) -> None:
+        """200 yanıtının Content-Length değerini beklenen boyutla karşılaştırır."""
+        if not self.total:
+            return
+        content_length = self._header_int(response_headers.get("Content-Length"))
+        if content_length is not None and content_length != self.total:
+            raise TransientDownloadError(
+                t("direct.part.incomplete_response"),
+                code="content_length_mismatch",
+            )
 
     def probe(self) -> None:
         self._check_stop()
@@ -551,6 +615,9 @@ class DirectDownloader:
                 self.total = max(0, total)
                 self.etag = str(response_headers.get("ETag") or "").strip()
                 self.last_modified = str(response_headers.get("Last-Modified") or "").strip()
+                self.content_md5 = re.sub(
+                    r"[\r\n]+", "", str(response_headers.get("Content-MD5") or "")
+                ).strip()[:512]
                 disposition = response_headers.get("Content-Disposition")
                 filename = filename_from_url(
                     self.final_url,
@@ -672,14 +739,21 @@ class DirectDownloader:
             # Sunucu içeriği değiştiyse yarım parçaları birleştirmeyelim.
             saved_etag = str(existing.get("etag") or "")
             saved_modified = str(existing.get("last_modified") or "")
-            same_content = (
-                (not self.etag or not saved_etag or self.etag == saved_etag)
-                and (
-                    not self.last_modified
-                    or not saved_modified
-                    or self.last_modified == saved_modified
+            saved_md5 = str(existing.get("content_md5") or "")
+            if saved_etag or self.etag:
+                same_content = bool(saved_etag and self.etag and self.etag == saved_etag)
+            elif saved_modified or self.last_modified:
+                same_content = bool(
+                    saved_modified
+                    and self.last_modified
+                    and self.last_modified == saved_modified
                 )
-            )
+            elif saved_md5 or self.content_md5:
+                same_content = bool(
+                    saved_md5 and self.content_md5 and saved_md5 == self.content_md5
+                )
+            else:
+                same_content = False
             if same_url and same_total and same_filename and same_content:
                 segments = existing.get("segments") or []
                 if isinstance(segments, list) and segments:
@@ -704,6 +778,8 @@ class DirectDownloader:
                             existing["etag"] = self.etag
                         if self.last_modified:
                             existing["last_modified"] = self.last_modified
+                        if self.content_md5:
+                            existing["content_md5"] = self.content_md5
                         self.segments = segments
                         self.filename = str(existing.get("filename") or self.filename)
                         self.total = int(existing.get("total") or self.total)
@@ -734,6 +810,7 @@ class DirectDownloader:
                 "filename": self.filename,
                 "etag": self.etag,
                 "last_modified": self.last_modified,
+                "content_md5": self.content_md5,
                 "ranges_supported": self.ranges_supported,
                 "segments": self.segments,
                 "created_at": time.time(),
@@ -789,14 +866,40 @@ class DirectDownloader:
         raw = getattr(response, "raw", None)
         read = getattr(raw, "read", None)
         if not callable(read):
-            yield from response.iter_content(chunk_size=self._adaptive_chunk_size())
+            try:
+                yield from response.iter_content(chunk_size=self._adaptive_chunk_size())
+            except (requests.RequestException, DownloadError):
+                raise
+            except (
+                urllib3_exceptions.HTTPError,
+                http.client.HTTPException,
+            ) as exc:
+                converted = self._stream_read_error(exc)
+                if converted is not None:
+                    raise converted from exc
+                raise
             return
         while True:
             chunk_size = self._adaptive_chunk_size()
             try:
-                chunk = read(chunk_size, decode_content=True)
-            except TypeError:
-                chunk = read(chunk_size)
+                try:
+                    chunk = read(chunk_size, decode_content=True)
+                except TypeError:
+                    chunk = read(chunk_size)
+            except (requests.RequestException, DownloadError):
+                raise
+            except (
+                urllib3_exceptions.HTTPError,
+                http.client.HTTPException,
+            ) as exc:
+                # Ham urllib3 akışı requests'in sarmalayıcı çevirisini atlar;
+                # ProtocolError/IncompleteRead/ReadTimeoutError burada tipli
+                # indirme hatasına dönüştürülmezse çalışan iş parçacığı sessizce
+                # ölür ve parça yarım kalırdı.
+                converted = self._stream_read_error(exc)
+                if converted is not None:
+                    raise converted from exc
+                raise
             if not chunk:
                 break
             yield chunk
@@ -866,6 +969,8 @@ class DirectDownloader:
         try:
             while not self.should_stop():
                 retry_after = 0.0
+                expected_response_bytes = None
+                received_response_bytes = 0
                 try:
                     request_start = start + existing
                     if expected and request_start > end:
@@ -873,6 +978,9 @@ class DirectDownloader:
                     headers = self._headers()
                     if self.ranges_supported or existing:
                         headers["Range"] = f"bytes={request_start}-{end if end >= 0 else ''}"
+                        validator = self.etag or self.last_modified
+                        if validator:
+                            headers["If-Range"] = validator
                     self._wait_for_throttle()
                     if self.should_stop():
                         return
@@ -925,13 +1033,31 @@ class DirectDownloader:
                                 # Sunucu Range'i yok saydı; tek akışa düş.
                                 self.range_failed.set()
                                 return
+                            self._validate_full_headers(response_headers)
                             mode = "wb"
                         else:
                             content_range = response_headers.get("Content-Range") or ""
-                            match = re.match(r"bytes\s+(\d+)-", content_range)
-                            if match and int(match.group(1)) != request_start:
-                                self.range_failed.set()
+                            parsed_range = _parse_content_range(content_range)
+                            if (
+                                parsed_range is None
+                                or parsed_range[2] is None
+                                or parsed_range[0] != request_start
+                                or (end >= 0 and parsed_range[1] > end)
+                                or parsed_range[2] != self.total
+                            ):
+                                self._set_error(
+                                    PermanentDownloadError(
+                                        t("direct.part.range_invalid"),
+                                        code="invalid_content_range",
+                                    )
+                                )
                                 return
+                            expected_response_bytes = (
+                                parsed_range[1] - parsed_range[0] + 1
+                            )
+                            self._validate_partial_headers(
+                                response_headers, expected_response_bytes
+                            )
                             mode = "ab" if existing > 0 else "wb"
                         if mode == "wb" and existing:
                             self._adjust_bytes(-existing)
@@ -942,12 +1068,27 @@ class DirectDownloader:
                                     return
                                 if not chunk:
                                     continue
+                                if status == 206:
+                                    received_response_bytes += len(chunk)
+                                    if received_response_bytes > expected_response_bytes:
+                                        raise PermanentDownloadError(
+                                            t("direct.part.range_invalid"),
+                                            code="invalid_content_range",
+                                        )
                                 handle.write(chunk)
                                 self._add_bytes(len(chunk))
                                 self._consume(len(chunk))
                                 self._emit_progress()
                                 if self.range_failed.is_set():
                                     return
+                    if (
+                        status == 206
+                        and received_response_bytes != expected_response_bytes
+                    ):
+                        raise TransientDownloadError(
+                            t("direct.part.incomplete_response"),
+                            code="incomplete_range_response",
+                        )
                     size = self._part_size(index)
                     if expected and size >= expected:
                         return
@@ -959,7 +1100,13 @@ class DirectDownloader:
                         )
                     existing = size
                     attempt = 0
-                except (requests.RequestException, DownloadError, OSError) as exc:
+                except (
+                    requests.RequestException,
+                    DownloadError,
+                    OSError,
+                    urllib3_exceptions.HTTPError,
+                    http.client.HTTPException,
+                ) as exc:
                     if self.should_stop():
                         return
                     if self.range_failed.is_set():
@@ -1085,6 +1232,9 @@ class DirectDownloader:
                 headers = self._headers()
                 if existing and self.ranges_supported:
                     headers["Range"] = f"bytes={existing}-"
+                    validator = self.etag or self.last_modified
+                    if validator:
+                        headers["If-Range"] = validator
                 self._wait_for_throttle()
                 if self.should_stop():
                     return
@@ -1137,6 +1287,7 @@ class DirectDownloader:
                             self._adjust_bytes(-existing)
                             existing = 0
                         mode = "wb"
+                        self._validate_full_headers(response_headers)
                         content_length = response_headers.get("Content-Length")
                         if content_length and not self.total:
                             try:
@@ -1147,30 +1298,54 @@ class DirectDownloader:
                                 pass
                     else:
                         content_range = response_headers.get("Content-Range") or ""
-                        match = re.search(r"/\s*(\d+)\s*$", content_range)
-                        if match and not self.total:
-                            self.total = int(match.group(1))
+                        parsed_range = _parse_content_range(content_range)
+                        if (
+                            parsed_range is None
+                            or parsed_range[2] is None
+                            or parsed_range[0] != existing
+                            or (self.total and parsed_range[2] != self.total)
+                        ):
+                            raise PermanentDownloadError(
+                                t("direct.part.range_invalid"),
+                                code="invalid_content_range",
+                            )
+                        range_start, range_end, range_total = parsed_range
+                        if range_total and not self.total:
+                            self.total = range_total
                             self.meta["total"] = self.total
                             self._write_meta()
-                        start_match = re.match(r"bytes\s+(\d+)-", content_range)
-                        if start_match and int(start_match.group(1)) != existing:
-                            # Sunucu beklenen konumdan başlamadı; dosyayı baştan yaz.
-                            if existing:
-                                self._adjust_bytes(-existing)
-                            existing = 0
-                            mode = "wb"
-                        else:
-                            mode = "ab" if existing > 0 else "wb"
+                        expected_response_bytes = range_end - range_start + 1
+                        self._validate_partial_headers(
+                            response_headers, expected_response_bytes
+                        )
+                        received_response_bytes = 0
+                        self.ranges_supported = True
+                        mode = "ab" if existing > 0 else "wb"
                     with part.open(mode) as handle:
                         for chunk in self._iter_content(response):
                             if self.should_stop():
                                 return
                             if not chunk:
                                 continue
+                            if status == 206:
+                                received_response_bytes += len(chunk)
+                                if received_response_bytes > expected_response_bytes:
+                                    raise PermanentDownloadError(
+                                        t("direct.part.range_invalid"),
+                                        code="invalid_content_range",
+                                    )
                             handle.write(chunk)
                             self._add_bytes(len(chunk))
                             self._consume(len(chunk))
                             self._emit_progress()
+                    if (
+                        status == 206
+                        and received_response_bytes != expected_response_bytes
+                    ):
+                        raise TransientDownloadError(
+                            t("direct.part.incomplete_response"),
+                            code="incomplete_range_response",
+                        )
                 size = self._part_size(0)
                 if not self.total:
                     # Boyut bilinmeyen akışta bağlantının düzgün kapanması tamamlanma sayılır.
@@ -1184,7 +1359,13 @@ class DirectDownloader:
                     )
                 existing = size
                 attempt = 0
-            except (requests.RequestException, DownloadError, OSError) as exc:
+            except (
+                requests.RequestException,
+                DownloadError,
+                OSError,
+                urllib3_exceptions.HTTPError,
+                http.client.HTTPException,
+            ) as exc:
                 if self.should_stop():
                     return
                 error = self._as_download_error(exc)
@@ -1214,8 +1395,49 @@ class DirectDownloader:
                 existing = self._part_size(0)
 
     # ------------------------------------------------------------------- merge
+    def _verify_part_sizes(self) -> None:
+        """Birleştirme öncesi her parçanın beklenen bayt sayısında olduğunu doğrular."""
+        if not self.total:
+            return
+        for index, segment in enumerate(self.segments):
+            expected = int(segment["end"]) - int(segment["start"]) + 1
+            if expected <= 0:
+                continue
+            actual = self._part_size(index)
+            if actual != expected:
+                raise TransientDownloadError(
+                    t(
+                        "direct.part.incomplete",
+                        index=index + 1,
+                        size=human_size(actual),
+                        expected=human_size(expected),
+                    ),
+                    code="incomplete_part",
+                )
+
+    def _expected_content_md5(self) -> bytes | None:
+        """Sunucunun Content-MD5 başlığını doğrulanmış 16 baytlık özete çevirir."""
+        raw = str(self.content_md5 or "").strip()
+        if not raw:
+            return None
+        try:
+            decoded = base64.b64decode(raw, validate=True)
+        except (binascii.Error, ValueError, TypeError):
+            return None
+        return decoded if len(decoded) == 16 else None
+
+    def _remove_failed_output(self, final_path: Path, *, drop_parts: bool) -> None:
+        for cleanup_path in (final_path, Path(str(final_path) + ".sha256")):
+            try:
+                cleanup_path.unlink()
+            except OSError:
+                pass
+        if drop_parts:
+            shutil.rmtree(self.part_dir, ignore_errors=True)
+
     def _merge_parts(self) -> str:
         self.status_cb("processing", t("task.detail.merging"))
+        self._verify_part_sizes()
         output_dir = self._output_dir()
         try:
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -1265,25 +1487,42 @@ class DirectDownloader:
             except OSError:
                 actual_size = -1
             if actual_size != self.total:
-                for cleanup_path in (final_path, Path(str(final_path) + ".sha256")):
-                    try:
-                        cleanup_path.unlink()
-                    except OSError:
-                        pass
+                self._remove_failed_output(final_path, drop_parts=False)
                 raise TransientDownloadError(
                     t("direct.merge.size_mismatch"),
                     code="size_mismatch",
                 )
-        shutil.rmtree(self.part_dir, ignore_errors=True)
-        if bool(self.config.get("verify_integrity", True)):
+        expected_md5 = self._expected_content_md5()
+        verify_integrity = bool(self.config.get("verify_integrity", True))
+        md5_hash = (
+            hashlib.md5(usedforsecurity=False) if expected_md5 is not None else None
+        )
+        sha_hash = hashlib.sha256() if verify_integrity else None
+        digest = ""
+        if md5_hash is not None or sha_hash is not None:
             try:
-                import hashlib
-
-                h = hashlib.sha256()
                 with open(final_path, "rb") as fh:
                     for block in iter(lambda: fh.read(1024 * 1024), b""):
-                        h.update(block)
-                digest = h.hexdigest()
+                        if md5_hash is not None:
+                            md5_hash.update(block)
+                        if sha_hash is not None:
+                            sha_hash.update(block)
+            except OSError as exc:
+                self._remove_failed_output(final_path, drop_parts=False)
+                raise error_from_os(exc, t("direct.merge.failed")) from exc
+        if expected_md5 is not None and md5_hash is not None:
+            if md5_hash.digest() != expected_md5:
+                # Bozuk parçaları tekrar birleştirmek anlamsız; temiz bir
+                # yeniden indirme için parçaları da kaldır.
+                self._remove_failed_output(final_path, drop_parts=True)
+                raise TransientDownloadError(
+                    t("direct.merge.checksum_mismatch"),
+                    code="checksum_mismatch",
+                )
+        shutil.rmtree(self.part_dir, ignore_errors=True)
+        if sha_hash is not None:
+            try:
+                digest = sha_hash.hexdigest()
                 self.log_cb(f"SHA-256: {digest}")
                 sidecar = Path(str(final_path) + ".sha256")
                 sidecar.write_text(f"{digest}  {Path(final_path).name}\n", encoding="utf-8")

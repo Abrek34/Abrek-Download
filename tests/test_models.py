@@ -189,8 +189,35 @@ class CaptureTests(unittest.TestCase):
 class YoutubeArgsTests(unittest.TestCase):
     def test_youtube_extra_args(self):
         expected = ["--remote-components", "ejs:github"]
-        self.assertEqual(youtube_extra_args("https://youtu.be/abc"), expected)
-        self.assertEqual(youtube_extra_args("https://www.youtube.com/watch?v=abc"), expected)
+        # Uzak bileşenler varsayılan olarak kapalıdır (opt-in).
+        self.assertEqual(youtube_extra_args("https://youtu.be/abc"), [])
+        self.assertEqual(
+            youtube_extra_args(
+                "https://youtu.be/abc",
+                allow_remote_components=True,
+                ssl_verify=True,
+            ),
+            expected,
+        )
+        self.assertEqual(
+            youtube_extra_args(
+                "https://www.youtube.com/watch?v=abc",
+                config={
+                    "allow_remote_components": True,
+                    "ssl_verify": True,
+                },
+            ),
+            expected,
+        )
+        # SSL doğrulaması kapalıyken uzak bileşenlere asla izin verilmez.
+        self.assertEqual(
+            youtube_extra_args(
+                "https://youtu.be/abc",
+                allow_remote_components=True,
+                ssl_verify=False,
+            ),
+            [],
+        )
         self.assertEqual(youtube_extra_args("https://example.com/video.mp4"), [])
 
 

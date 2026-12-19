@@ -25,6 +25,7 @@ from .config import (
     API_PORT,
     CAPTURES_FILE,
     PARTS_DIR,
+    PROJECT_DIR,
     QUEUE_FILE,
     STATS_FILE,
     VERSION,
@@ -62,6 +63,7 @@ from .models import (
     make_capture,
 )
 from .stats import StatsStore
+from .guard_proxy import GuardProxy, GuardProxyError, safe_subprocess_env
 from .netguard import BlockedUrlError, safe_get, url_allowed, validate_url
 from .probe import MediaProbe, hls_first_segment, probe_bytes
 from .sniff import (
@@ -97,6 +99,7 @@ from .ytdlp import (
     DownloadCanceled as YtCanceled,
     DownloadPaused as YtPaused,
     YtDlpDownloader,
+    secure_header_config,
     ssl_verify_args,
     youtube_extra_args,
     ytdlp_base_command,
@@ -481,21 +484,56 @@ class DownloadManager:
         return self._ytdlp_version_cache
 
     def update_ytdlp(self, callback: Callable[[bool, str], None]) -> None:
+        """Bağımlılıkları SHA-256 kilitli requirements.lock üzerinden günceller."""
+        lock_path = Path(PROJECT_DIR) / "requirements.lock"
+
         def worker() -> None:
             try:
+                if lock_path.is_symlink() or not lock_path.is_file():
+                    callback(False, f"Bağımlılık kilidi bulunamadı: {lock_path.name}")
+                    return
+                if lock_path.stat().st_size > 2 * 1024 * 1024:
+                    callback(False, "Bağımlılık kilidi beklenenden büyük.")
+                    return
+                env = safe_subprocess_env()
+                for key in list(env):
+                    if key.upper().startswith("PIP_"):
+                        env.pop(key, None)
+                env.update(
+                    {
+                        "PIP_CONFIG_FILE": os.devnull,
+                        "PIP_NO_INPUT": "1",
+                        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+                    }
+                )
                 result = subprocess.run(
-                    [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"],
+                    [
+                        sys.executable,
+                        "-m",
+                        "pip",
+                        "--isolated",
+                        "install",
+                        "--no-input",
+                        "--disable-pip-version-check",
+                        "--no-deps",
+                        "--only-binary=:all:",
+                        "--require-hashes",
+                        "--upgrade",
+                        "-r",
+                        str(lock_path),
+                    ],
                     capture_output=True,
                     text=True,
                     timeout=300,
-                    env=None,
+                    env=env,
                 )
                 output = (result.stdout or "") + "\n" + (result.stderr or "")
-                output = output.strip()[-1500:]
-                self._ytdlp_version_cache = None
+                output = redact_text(output.strip()[-1500:], 1500)
+                if result.returncode == 0:
+                    self._ytdlp_version_cache = None
                 callback(result.returncode == 0, output)
             except Exception as exc:
-                callback(False, str(exc))
+                callback(False, redact_text(str(exc), 500))
 
         threading.Thread(target=worker, name="videoavci-ytdlp-update", daemon=True).start()
 
@@ -684,46 +722,43 @@ class DownloadManager:
         request_headers = dict(headers)
         if byte_range:
             request_headers["Range"] = byte_range
-        try:
-            with safe_get(
-                session,
-                url,
-                allow_private=self._allow_local_network(),
-                headers=request_headers,
-                timeout=(10, 20),
-                stream=True,
-            ) as response:
-                if response.status_code not in (200, 206):
+        with safe_get(
+            session,
+            url,
+            allow_private=self._allow_local_network(),
+            headers=request_headers,
+            timeout=(10, 20),
+            stream=True,
+        ) as response:
+            if response.status_code not in (200, 206):
+                return None
+            response_headers = getattr(response, "headers", {}) or {}
+            content_type = str(response_headers.get("Content-Type") or "")
+            content_length = str(response_headers.get("Content-Length") or "")
+            content_range = str(response_headers.get("Content-Range") or "")
+            total = 0
+            match = re.search(r"/\s*(\d+)\s*$", content_range)
+            if match:
+                total = int(match.group(1))
+            elif content_length:
+                try:
+                    total = int(content_length)
+                except ValueError:
+                    total = 0
+            data = bytearray()
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                if not chunk:
+                    continue
+                data.extend(chunk)
+                if len(data) > PROBE_MAX_BYTES:
+                    # Beklenenden büyük parçayı belleğe almayalım.
                     return None
-                response_headers = getattr(response, "headers", {}) or {}
-                content_type = str(response_headers.get("Content-Type") or "")
-                content_length = str(response_headers.get("Content-Length") or "")
-                content_range = str(response_headers.get("Content-Range") or "")
-                total = 0
-                match = re.search(r"/\s*(\d+)\s*$", content_range)
-                if match:
-                    total = int(match.group(1))
-                elif content_length:
-                    try:
-                        total = int(content_length)
-                    except ValueError:
-                        total = 0
-                data = bytearray()
-                for chunk in response.iter_content(chunk_size=64 * 1024):
-                    if not chunk:
-                        continue
-                    data.extend(chunk)
-                    if len(data) > PROBE_MAX_BYTES:
-                        # Beklenenden büyük parçayı belleğe almayalım.
-                        return None
-                return (
-                    bytes(data),
-                    str(getattr(response, "url", "") or url),
-                    content_type,
-                    total,
-                )
-        except BlockedUrlError:
-            return None
+            return (
+                bytes(data),
+                str(getattr(response, "url", "") or url),
+                content_type,
+                total,
+            )
 
     def _proxies(self) -> dict[str, str]:
         """Yapılandırılmış proxy'yi ``requests`` biçiminde döner."""
@@ -806,6 +841,8 @@ class DownloadManager:
                     tail,
                 )
             return _ProbeSample(init_data, "", current, "", manifest)
+        except BlockedUrlError:
+            raise
         except Exception:
             return None
         finally:
@@ -878,12 +915,38 @@ class DownloadManager:
             return None
         return probe_file_streams(path)
 
+    def _config_value(self, key: str, default: Any = None) -> Any:
+        config = getattr(self, "config", None)
+        if config is None:
+            return default
+        try:
+            if hasattr(config, "get"):
+                return config.get(key, default)
+            return getattr(config, key, default)
+        except Exception:
+            return default
+
+    def _probe_guard_proxy(self) -> GuardProxy:
+        return GuardProxy(
+            allow_private=self._allow_local_network(),
+            upstream_proxy=str(self._config_value("proxy", "") or ""),
+            ssl_verify=bool(self._config_value("ssl_verify", True)),
+        )
+
     def _probe_with_ytdlp(self, url: str, referer: str) -> MediaProbe | None:
         """Yerleşik ayrıştırıcı yetersizse yt-dlp meta verisini kullanır."""
         if not url:
             return None
         from .utils import USER_AGENT
 
+        try:
+            validate_url(
+                url,
+                allow_private=self._allow_local_network(),
+                resolve=True,
+            )
+        except BlockedUrlError:
+            return None
         cmd = [
             sys.executable,
             "-m",
@@ -897,19 +960,24 @@ class DownloadManager:
             USER_AGENT,
             "--dump-single-json",
         ]
-        cmd += youtube_extra_args(url)
+        cmd += youtube_extra_args(url, config=getattr(self, "config", None))
         cmd += ssl_verify_args(getattr(self, "config", None))
-        if referer:
-            cmd += ["--add-header", f"Referer:{referer}"]
-        cmd += [url]
         try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=45,
-            )
-        except (OSError, subprocess.SubprocessError):
+            with secure_header_config(
+                {"Referer": referer} if referer else None
+            ) as header_args:
+                with self._probe_guard_proxy() as guard:
+                    cmd += header_args
+                    cmd += ["--proxy", guard.url]
+                    cmd += [url]
+                    result = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=45,
+                        env=safe_subprocess_env(),
+                    )
+        except (OSError, subprocess.SubprocessError, GuardProxyError):
             return None
         if result.returncode != 0 or not result.stdout.strip():
             return None
@@ -1042,7 +1110,11 @@ class DownloadManager:
                 return
 
             probe = MediaProbe(video_known=False, audio_known=False)
-            sample = self._fetch_probe_sample(url, referer)
+            try:
+                sample = self._fetch_probe_sample(url, referer)
+            except BlockedUrlError:
+                # Engellenen hedefte yt-dlp dahil hiçbir ağ denemesi yapma.
+                return
             if sample is not None:
                 # Manifest ve indirilen örnek birbirini tamamlar (ör. HLS init
                 # haritası ses/görüntü bilgisini, segment ise çözünürlüğü verir).
@@ -1540,6 +1612,7 @@ class DownloadManager:
             return False
 
         task.retry_count += 1
+        safe_message = redact_text(message)
         retry_after = float(getattr(error, "retry_after", 0.0) or 0.0)
         delay = max(
             auto_retry_delay(task.retry_count),
@@ -1547,7 +1620,7 @@ class DownloadManager:
         )
         task.status = "queued"
         task.available_at = time.time() + delay
-        task.error = message
+        task.error = safe_message
         task.speed = 0.0
         task.eta = 0
         task.detail = t(
@@ -1565,7 +1638,7 @@ class DownloadManager:
             delay,
             task.retry_count,
             limit,
-            message,
+            safe_message,
         )
         return True
 
@@ -1715,6 +1788,10 @@ class DownloadManager:
 
     def _probe_av(self, url: str, referer: str = "") -> tuple[bool, bool]:
         """URL'nin ses ve görüntü içerip içermediğini yt-dlp ile hızlıca sınar."""
+        try:
+            self._validate_network_target(url)
+        except PermanentDownloadError:
+            return False, False
         cmd = ytdlp_base_command() + [
             "--no-playlist",
             "--no-warnings",
@@ -1724,19 +1801,22 @@ class DownloadManager:
             "--user-agent",
             USER_AGENT,
         ]
-        cmd += youtube_extra_args(url)
+        cmd += youtube_extra_args(url, config=getattr(self, "config", None))
         cmd += ssl_verify_args(getattr(self, "config", None))
-        if referer:
-            cmd += ["--add-header", f"Referer:{referer}"]
-        cmd.append(url)
         try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=45,
-                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-            )
+            with secure_header_config(
+                {"Referer": referer} if referer else None
+            ) as header_args:
+                with self._probe_guard_proxy() as guard:
+                    cmd += header_args
+                    cmd += ["--proxy", guard.url, url]
+                    result = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=45,
+                        env=safe_subprocess_env(),
+                    )
         except Exception:
             return False, False
         if result.returncode != 0 or not result.stdout.strip():
@@ -2125,6 +2205,7 @@ class DownloadManager:
         audio_only: bool = False,
         video_only: bool = False,
     ) -> str:
+        self._validate_network_target(url)
         orig_url = task.url
         task.url = url
         downloader = YtDlpDownloader(
@@ -2347,7 +2428,7 @@ class DownloadManager:
                 if combined_url and combined_url != task.url:
                     log.info(
                         "Birleştirme yerine sesli birleşik akış deneniyor: %s",
-                        combined_url[:160],
+                        redact_url(combined_url, 160),
                     )
                     try:
                         path = self._download_one(task, combined_url, task_id)
@@ -2488,6 +2569,9 @@ class DownloadManager:
     ) -> str:
         """Tek bir adayı ffmpeg yedeğiyle indirir, doğrular ve yolu döndürür."""
         self._check_fallback_stop(task_id)
+        self._validate_network_target(url)
+        if audio_url:
+            self._validate_network_target(audio_url)
         fallback = FfmpegDownloader(
             task,
             self.config,
@@ -2559,6 +2643,13 @@ class DownloadManager:
         original_title = str(task.title or "").strip()
         for page in pages:
             self._check_fallback_stop(task_id)
+            try:
+                self._validate_network_target(page)
+            except PermanentDownloadError as exc:
+                self._log_callback(task_id)(
+                    f"Güvenlik nedeniyle sayfa yedeği atlandı: {redact_text(str(exc), 160)}"
+                )
+                continue
             self._log_callback(task_id)(
                 f"Video sayfası yt-dlp ile deneniyor: {page[:200]}"
             )
@@ -2657,7 +2748,7 @@ class DownloadManager:
         log.info(
             "Ana indirme başarısız, ffmpeg yedeği deneniyor: %s (%s)",
             task_id,
-            primary_error,
+            redact_text(str(primary_error), 500),
         )
         self._log_callback(task_id)(f"Ana indirme başarısız: {primary_error}")
         self._status_callback(task_id)("downloading", t("task.detail.fallback"))
@@ -2689,6 +2780,9 @@ class DownloadManager:
                 )
                 return ""
             if audio and not url_allowed(audio, allow_private=allow_local):
+                self._log_callback(task_id)(
+                    f"Güvenlik: yerel ağ adresi atlandı: {redact_url(audio, 160)}"
+                )
                 audio = ""
             key = (video, audio)
             if key in attempted or attempts >= MAX_FALLBACK_CANDIDATES:
@@ -2743,10 +2837,17 @@ class DownloadManager:
             if is_http_url(page) and page not in sniff_pages:
                 sniff_pages.append(page)
 
+        allow_local = self._allow_local_network()
         for page in sniff_pages:
             self._check_fallback_stop(task_id)
             if attempts >= MAX_FALLBACK_CANDIDATES:
                 break
+            if not url_allowed(page, allow_private=allow_local):
+                self._log_callback(task_id)(
+                    "Güvenlik: yerel ağ adresi atlandı: "
+                    + redact_url(page, 160)
+                )
+                continue
             self._status_callback(task_id)("analyzing", t("task.detail.sniffing"))
             self._log_callback(task_id)(f"Sayfa taranıyor: {page[:200]}")
             try:
@@ -2772,6 +2873,12 @@ class DownloadManager:
                 if attempts >= MAX_FALLBACK_CANDIDATES:
                     break
                 if stream.kind not in {"hls", "dash"}:
+                    continue
+                if not url_allowed(stream.url, allow_private=allow_local):
+                    self._log_callback(task_id)(
+                        "Güvenlik: yerel ağ adresi atlandı: "
+                        + redact_url(stream.url, 160)
+                    )
                     continue
                 stream_referer = page if page != stream.url else (referer or "")
                 try:
@@ -2801,6 +2908,7 @@ class DownloadManager:
             for candidate in build_download_candidates(
                 streams,
                 audio_only=(quality == "audio"),
+                allow_private=allow_local,
             ):
                 if attempts >= MAX_FALLBACK_CANDIDATES:
                     break
@@ -2816,7 +2924,7 @@ class DownloadManager:
             log.info(
                 "FFmpeg yedeği başarısız oldu (%s deneme): %s",
                 len(errors),
-                errors[-1],
+                redact_text(str(errors[-1]), 500),
             )
         return ""
 
@@ -3017,6 +3125,7 @@ class DownloadManager:
 
     def check_playlist(self, url: str) -> dict | None:
         from .ytdlp import extract_playlist_info
+        self._validate_network_target(url)
         cookies = str(self.config.get("cookies_browser", "none") or "none")
         return extract_playlist_info(
             url,
@@ -3024,6 +3133,10 @@ class DownloadManager:
             cookies_file=str(self.config.get("cookies_file", "") or ""),
             proxy=str(self.config.get("proxy", "") or ""),
             ssl_verify=bool(self.config.get("ssl_verify", True)),
+            allow_remote_components=bool(
+                self.config.get("allow_remote_components", False)
+            ),
+            allow_local_network=self._allow_local_network(),
         )
 
     def add_playlist_items(self, items: list[dict], quality: str | None = None) -> int:

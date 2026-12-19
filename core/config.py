@@ -13,7 +13,7 @@ from .utils import atomic_write_json, load_json
 
 APP_NAME = "Abrek Download"
 APP_SLUG = "videoavci"
-VERSION = "1.18.1"
+VERSION = "1.19.0"
 
 if getattr(sys, "frozen", False):
     PROJECT_DIR = Path(sys._MEIPASS)
@@ -129,9 +129,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "organize_by_type": False,
     # Ses akışı olmayan videoları da tamamlanmış say (ör. ekran kaydı).
     "allow_silent_video": False,
+    # yt-dlp'nin YouTube JS çözücüsü gibi uzak bileşenleri indirmesine izin
+    # verir. Varsayılan kapalıdır; kullanıcı bilinçli açmalıdır.
+    "allow_remote_components": False,
 }
 
 API_TOKEN_MIN_LENGTH = 8
+API_TOKEN_MAX_LENGTH = 512
 QUALITIES = {"best", "2160", "1440", "1080", "720", "480", "audio"}
 COOKIE_BROWSERS = {"none", "brave", "firefox", "chrome", "chromium"}
 LANGUAGES = {"tr", "en"}
@@ -177,22 +181,51 @@ def generate_api_token() -> str:
     return secrets.token_urlsafe(24)
 
 
+def normalize_api_token(value: Any) -> str:
+    """Geçerli bir API token'ı döndürür; geçersiz/boş değerlerde boş dize.
+
+    Token yalnızca yazdırılabilir, boşluk içermeyen karakterlerden oluşmalı
+    ve asgari uzunluk sınırını aşmalıdır. Boşluk/denetim karakteri içeren
+    değerler başlık enjeksiyonu veya kazara kısa parola riski taşır.
+    """
+    if not isinstance(value, str):
+        return ""
+    token = value.strip()
+    if len(token) < API_TOKEN_MIN_LENGTH or len(token) > API_TOKEN_MAX_LENGTH:
+        return ""
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in token):
+        return ""
+    return token
+
+
+def is_valid_api_token(value: Any) -> bool:
+    return bool(normalize_api_token(value))
+
+
+def _secure_mkdir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
 def ensure_dirs() -> None:
     for directory in (CONFIG_DIR, DATA_DIR, STATE_DIR, LOG_DIR, PARTS_DIR):
-        directory.mkdir(parents=True, exist_ok=True)
+        _secure_mkdir(directory)
 
 
 class Config:
     def __init__(self, path: Path = CONFIG_FILE):
         self.path = Path(path)
         self.data: dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
+        self._token_generated = False
         is_new_install = not self.path.exists()
         self.load()
-        if is_new_install and not self.data.get("api_token"):
-            # İlk kurulumda API token'ı güvenli varsayılanla üret. Eski ayar
-            # dosyalarındaki boş token geriye uyumluluk için korunur; kullanıcı
-            # Ayarlar'dan yeni anahtar üretebilir.
-            self.data["api_token"] = generate_api_token()
+        if is_new_install or getattr(self, "_token_generated", False):
+            # İlk kurulumda ve eski boş/geçersiz token'lı ayarlarda API
+            # token'ı güvenli varsayılanla üretilip diske yazılır. Kimlik
+            # doğrulaması artık fail-closed'dur; boş token erişim açmaz.
             try:
                 self.save()
             except OSError:
@@ -230,6 +263,7 @@ class Config:
             "allow_local_network",
             "organize_by_type",
             "allow_silent_video",
+            "allow_remote_components",
         ):
             self.data[key] = _coerce_bool(self.data.get(key), bool(DEFAULT_CONFIG[key]))
 
@@ -262,7 +296,11 @@ class Config:
         self.data["history_limit"] = _coerce_int(
             self.data.get("history_limit"), 200, 0, 2000
         )
-        self.data["api_token"] = _coerce_text(self.data.get("api_token"))
+        token = normalize_api_token(self.data.get("api_token"))
+        if not token:
+            token = generate_api_token()
+            self._token_generated = True
+        self.data["api_token"] = token
 
     def load(self) -> None:
         stored = load_json(self.path, {})
@@ -276,10 +314,13 @@ class Config:
         atomic_write_json(self.path, self.data)
 
     def ensure_api_token(self) -> str:
-        """Boşsa yeni bir API token'ı üretip ayarlara yazar."""
-        token = str(self.data.get("api_token") or "").strip()
+        """Geçerli değilse yeni bir API token'ı üretip ayarlara yazar."""
+        token = normalize_api_token(self.data.get("api_token"))
         if not token:
             token = generate_api_token()
+            self.data["api_token"] = token
+            self.save()
+        elif token != self.data.get("api_token"):
             self.data["api_token"] = token
             self.save()
         return token

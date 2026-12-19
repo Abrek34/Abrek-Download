@@ -94,6 +94,7 @@ class LocaleParityTests(unittest.TestCase):
             "server.dashboard.download_dir",
             "server.dashboard.api",
             "firefox.geckodriver.version_mismatch",
+            "firefox.geckodriver.checksum_mismatch",
             "firefox.geckodriver.too_many_members",
             "firefox.adblock.invalid",
             "firefox.launch.busy",

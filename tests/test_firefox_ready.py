@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -121,11 +122,13 @@ class FirefoxReadyDiscoveryTests(unittest.TestCase):
 
     def test_download_geckodriver_accepts_expected_version(self):
         payload = make_geckodriver_tar("0.37.1")
+        digest = hashlib.sha256(payload).hexdigest()
         with tempfile.TemporaryDirectory() as root:
             target = Path(root) / "geckodriver"
             messages: list[str] = []
             with (
                 mock.patch.object(fr, "_state_dirs"),
+                mock.patch.object(fr, "geckodriver_archive_sha256", return_value=digest),
                 mock.patch.object(
                     fr.urllib.request, "urlopen", return_value=io.BytesIO(payload)
                 ),
@@ -138,12 +141,50 @@ class FirefoxReadyDiscoveryTests(unittest.TestCase):
             self.assertTrue(os.access(target, os.X_OK))
             self.assertTrue(any("0.37.1" in message for message in messages))
 
-    def test_download_geckodriver_rejects_wrong_version(self):
-        payload = make_geckodriver_tar("0.99.0")
+    def test_geckodriver_archive_hashes_are_pinned_per_asset(self):
+        with mock.patch.object(fr.platform, "machine", return_value="x86_64"):
+            self.assertEqual(
+                fr.geckodriver_archive_sha256(),
+                "e815130ea95983e162ae91843b48d3a3ce991735635fce83a647afde21e09f7e",
+            )
+        with mock.patch.object(fr.platform, "machine", return_value="aarch64"):
+            self.assertEqual(
+                fr.geckodriver_archive_sha256(),
+                "8fd90b951422fbad5b56539fb344dff66eb3f986d615d8d6fde9f1f62dad610c",
+            )
+
+    def test_download_geckodriver_rejects_checksum_mismatch_before_extract(self):
+        payload = make_geckodriver_tar("0.37.1")
         with tempfile.TemporaryDirectory() as root:
             target = Path(root) / "geckodriver"
             with (
                 mock.patch.object(fr, "_state_dirs"),
+                mock.patch.object(
+                    fr, "geckodriver_archive_sha256", return_value="0" * 64
+                ),
+                mock.patch.object(
+                    fr.urllib.request, "urlopen", return_value=io.BytesIO(payload)
+                ),
+                mock.patch.object(
+                    fr.tarfile,
+                    "open",
+                    side_effect=AssertionError("özet uyuşmazlığında arşiv açılmamalı"),
+                ),
+            ):
+                with self.assertRaises(RuntimeError) as context:
+                    fr.download_geckodriver(target=target)
+            self.assertIn("SHA-256", str(context.exception))
+            self.assertFalse(target.exists())
+            self.assertEqual(list(Path(root).iterdir()), [])
+
+    def test_download_geckodriver_rejects_wrong_version(self):
+        payload = make_geckodriver_tar("0.99.0")
+        digest = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "geckodriver"
+            with (
+                mock.patch.object(fr, "_state_dirs"),
+                mock.patch.object(fr, "geckodriver_archive_sha256", return_value=digest),
                 mock.patch.object(
                     fr.urllib.request, "urlopen", return_value=io.BytesIO(payload)
                 ),
@@ -161,6 +202,11 @@ class FirefoxReadyDiscoveryTests(unittest.TestCase):
                 mock.patch.object(fr, "_state_dirs"),
                 mock.patch.object(fr, "GECKODRIVER_MAX_ARCHIVE_BYTES", 8),
                 mock.patch.object(
+                    fr,
+                    "geckodriver_archive_sha256",
+                    return_value=hashlib.sha256(b"x" * 9).hexdigest(),
+                ),
+                mock.patch.object(
                     fr.urllib.request,
                     "urlopen",
                     return_value=io.BytesIO(b"x" * 9),
@@ -172,10 +218,12 @@ class FirefoxReadyDiscoveryTests(unittest.TestCase):
 
     def test_download_geckodriver_rejects_too_many_members(self):
         payload = make_geckodriver_tar("0.37.1", extra_members=2)
+        digest = hashlib.sha256(payload).hexdigest()
         with tempfile.TemporaryDirectory() as root:
             target = Path(root) / "geckodriver"
             with (
                 mock.patch.object(fr, "_state_dirs"),
+                mock.patch.object(fr, "geckodriver_archive_sha256", return_value=digest),
                 mock.patch.object(fr, "GECKODRIVER_MAX_MEMBERS", 1),
                 mock.patch.object(
                     fr.urllib.request, "urlopen", return_value=io.BytesIO(payload)
@@ -221,6 +269,14 @@ class FirefoxReadyPackageTests(unittest.TestCase):
                     set(archive.namelist()),
                     {"manifest.json", "background.js"},
                 )
+            # Symlink'ler XPI'ye alınmaz.
+            outside = project / "outside.txt"
+            outside.write_text("gizli", encoding="utf-8")
+            (source / "link.txt").symlink_to(outside)
+            xpi = fr.build_xpi(project)
+            with zipfile.ZipFile(xpi) as archive:
+                self.assertNotIn("link.txt", archive.namelist())
+                self.assertNotIn("gizli", archive.read("manifest.json").decode("utf-8"))
 
 
 class FirefoxAdblockTests(unittest.TestCase):

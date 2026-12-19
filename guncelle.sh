@@ -14,6 +14,11 @@ if [ ! -f "$PROJECT_DIR/deps.sh" ]; then
 fi
 source "$PROJECT_DIR/deps.sh"
 
+if ! abrek_python_version_ok "$PYTHON"; then
+    echo "Hata: Python ${ABREK_MIN_PYTHON_VERSION}+ gerekli." >&2
+    exit 1
+fi
+
 if [ ! -x ".venv/bin/python" ] || ! .venv/bin/python -c "import sys" >/dev/null 2>&1; then
     if [ -d ".venv" ]; then
         echo "Sanal ortam bozuk; onarılıyor…"
