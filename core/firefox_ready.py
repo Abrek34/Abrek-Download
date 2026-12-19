@@ -817,7 +817,11 @@ def _pair_extension_token_safe(
 ) -> bool:
     """Geçerli token varsa eklentiyi eşleştirir; hata tarayıcıyı engellemez."""
     token = normalize_api_token(api_token)
-    if not token or not addon or not port or not session_id:
+    if not token:
+        log.warning("Eklenti erişim anahtarı boş; otomatik eşleştirme atlandı")
+        return False
+    if not addon or not port or not session_id:
+        log.warning("Eklenti erişim anahtarı otomatik eşleştirilemedi: oturum bilgisi eksik")
         return False
     try:
         paired = _pair_extension_token(port, session_id, addon, token)

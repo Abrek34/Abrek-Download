@@ -1093,15 +1093,19 @@ class FirefoxReadyPairingTests(unittest.TestCase):
 
     def test_pair_extension_token_safe_validates_and_redacts_logs(self):
         with mock.patch.object(fr, "_pair_extension_token") as pair:
-            self.assertFalse(
-                fr._pair_extension_token_safe(4567, "sid", "addon@test", "")
-            )
-            self.assertFalse(
-                fr._pair_extension_token_safe(
-                    4567, "sid", "addon@test", "kisa"
+            with self.assertLogs("videoavci.firefox_ready", level="WARNING") as logs:
+                self.assertFalse(
+                    fr._pair_extension_token_safe(4567, "sid", "addon@test", "")
                 )
-            )
+                self.assertFalse(
+                    fr._pair_extension_token_safe(
+                        4567, "sid", "addon@test", "kisa"
+                    )
+                )
             pair.assert_not_called()
+        joined = "\n".join(logs.output)
+        self.assertIn("otomatik eşleştirme atlandı", joined)
+        self.assertNotIn("kisa", joined)
 
         with mock.patch.object(
             fr, "_pair_extension_token", side_effect=RuntimeError("bağlantı hatası")

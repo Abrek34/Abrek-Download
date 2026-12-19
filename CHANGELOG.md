@@ -1,5 +1,20 @@
 # Sürüm Notları
 
+## 1.19.2 — 2026-12-19
+
+### “Firefox'u hazır aç” otomatik token eşleştirmesi düzeltmesi
+
+- **Kök neden:** 1.19.1'de arayüzden başlatılan “Firefox'u hazır aç” akışı API
+  token'ını `app.config` üzerinden okumaya çalışıyordu; uygulamada yapılandırma
+  nesnesinin adı `app.cfg`. Token boş kaldığı için otomatik eşleştirme sessizce
+  atlanıyor ve yeni açılan geçici Firefox eklentisi 403 alıyordu.
+- **Düzeltme:** Arayüz artık token'ı `app.cfg` üzerinden okuyup
+  `launch_firefox_ready` çağrısına aktarıyor. Boş/eksik token durumunda
+  `_pair_extension_token_safe` sessiz kalmak yerine token değerini içermeyen
+  uyarı günlüğü yazıyor.
+- **Testler:** Arayüzün `app.cfg` içindeki token'ı başlatma çağrısına aktardığını
+  doğrulayan regresyon testi ve boş/geçersiz token günlüklemesi testi eklendi.
+
 ## 1.19.1 — 2026-12-19
 
 ### Firefox eklentisi eşleştirme ve indirme geri bildirimi düzeltmeleri

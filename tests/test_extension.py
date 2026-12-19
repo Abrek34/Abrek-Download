@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 EXT = ROOT / "extension"
@@ -224,6 +225,50 @@ class ExtensionContractTests(unittest.TestCase):
         self.assertIn("/moz/addon/install", launcher)
         self.assertIn("temporary", launcher)
         self.assertIn("--install-geckodriver", launcher)
+
+    def test_firefox_ready_button_passes_app_cfg_api_token(self):
+        from ui import extension as extension_ui
+
+        token = "T" * 32
+        calls = {}
+
+        class DummyCfg:
+            def get(self, key, default=None):
+                return token if key == "api_token" else default
+
+        class DummyApp:
+            cfg = DummyCfg()
+
+            def post(self, fn):
+                fn()
+
+        class DummyThread:
+            def __init__(self, target=None, **kwargs):
+                calls["target"] = target
+
+            def start(self):
+                calls["target"]()
+
+        page = object.__new__(extension_ui.ExtensionPage)
+        page.app = DummyApp()
+        page._launching_firefox = False
+        page.firefox_ready_button = None
+        page._finish_firefox_ready = lambda ok, value: calls.update(
+            ok=ok, value=value
+        )
+        with (
+            mock.patch.object(extension_ui.threading, "Thread", DummyThread),
+            mock.patch.object(
+                extension_ui,
+                "launch_firefox_ready",
+                return_value="videoavci@local",
+            ) as launch,
+        ):
+            extension_ui.ExtensionPage.open_firefox_ready(page)
+
+        launch.assert_called_once_with(progress=mock.ANY, api_token=token)
+        self.assertTrue(calls.get("ok"))
+        self.assertEqual(calls.get("value"), "videoavci@local")
 
     def test_popup_token_field_is_masked_and_toggleable(self):
         for browser in ("chrome", "firefox"):

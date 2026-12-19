@@ -352,7 +352,7 @@ class ExtensionPage(tk.Frame):
 
         api_token = ""
         try:
-            config = getattr(self.app, "config", None)
+            config = getattr(self.app, "cfg", None)
             if config is not None and hasattr(config, "get"):
                 api_token = str(config.get("api_token", "") or "")
         except Exception:
